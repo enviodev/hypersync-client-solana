@@ -11,7 +11,8 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Error parsing text into one of the fixed-size byte newtypes: it isn't
-/// base58, or holds another number of bytes.
+/// base58, or holds another number of bytes. It leaves the text out: that may
+/// be a private key pasted by mistake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ParseBase58Error {
@@ -19,16 +20,14 @@ pub struct ParseBase58Error {
     pub ty: &'static str,
     /// Expected byte length after decoding.
     pub expected_len: usize,
-    /// The text that was refused.
-    pub text: String,
 }
 
 impl fmt::Display for ParseBase58Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{:?} is not a valid {}: expected base58 text of {} bytes",
-            self.text, self.ty, self.expected_len
+            "invalid {}: expected base58 text of {} bytes",
+            self.ty, self.expected_len
         )
     }
 }
@@ -85,7 +84,6 @@ macro_rules! base58_newtype {
                     Err(_) => Err(ParseBase58Error {
                         ty: stringify!($name),
                         expected_len: $len,
-                        text: s.to_owned(),
                     }),
                 }
             }
@@ -440,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn a_parse_error_names_the_text_and_what_was_expected() {
+    fn a_parse_error_says_what_was_expected_and_not_the_text() {
         assert_eq!(
             [
                 "payer".parse::<Address>().unwrap_err().to_string(),
@@ -450,9 +448,9 @@ mod tests {
                     .to_string(),
             ],
             [
-                "\"payer\" is not a valid Address: expected base58 text of 32 bytes",
-                "\"\" is not a valid Hash: expected base58 text of 32 bytes",
-                "\"0OIl\" is not a valid Signature: expected base58 text of 64 bytes",
+                "invalid Address: expected base58 text of 32 bytes",
+                "invalid Hash: expected base58 text of 32 bytes",
+                "invalid Signature: expected base58 text of 64 bytes",
             ]
         );
     }
