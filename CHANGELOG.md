@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `Address`, `Hash` and `Signature` convert to and from base58 with `five8`
+  instead of `bs58`, several times faster. The accepted texts and the errors
+  are the same.
+
 ## [0.3.0] - 2026-11-05
 
 ### Added
