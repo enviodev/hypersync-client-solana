@@ -26,6 +26,11 @@ pub struct ClientConfig {
     /// Enabled by default. Against a server without the cache this costs
     /// nothing: the client only sends ids the server has handed it.
     pub enable_query_cache: bool,
+    /// Whether to ask the server for zstd-compressed Arrow responses.
+    ///
+    /// Enabled by default. Servers without support ignore the request, and
+    /// both kinds of response decode to the same data.
+    pub enable_arrow_compression: bool,
 }
 
 impl Default for ClientConfig {
@@ -39,6 +44,7 @@ impl Default for ClientConfig {
             retry_ceiling_ms: 5_000,
             proactive_rate_limit_sleep: true,
             enable_query_cache: true,
+            enable_arrow_compression: true,
         }
     }
 }

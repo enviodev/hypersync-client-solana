@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- zstd-compressed Arrow responses: `/query/arrow` and `/query/arrow/by-id`
+  requests carry `x-hypersync-arrow-compression: zstd`, and compressed and
+  uncompressed responses decode to the same data. Servers without support
+  ignore the header. On by default; opt out with
+  `ClientConfig::enable_arrow_compression = false` (Node:
+  `enableArrowCompression`).
+
+### Changed
+
+- `response_bytes` counts bytes received, so it is smaller for a compressed
+  response. `StreamConfig::response_bytes_floor` / `response_bytes_ceiling`
+  compare against it, so streams settle on larger slot ranges per request.
+- Decoding joins each table's batches once instead of once per batch, which
+  was quadratic for responses with many small batches.
+
 ## [0.3.0] - 2026-11-05
 
 ### Added

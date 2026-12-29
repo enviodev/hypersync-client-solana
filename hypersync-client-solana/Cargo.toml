@@ -13,7 +13,7 @@ categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
 anyhow = "1"
-arrow = { version = "57", features = ["ipc"] }
+arrow = { version = "57", features = ["ipc_compression"] }
 borsh = "1"
 bs58 = "0.5"
 futures = "0.3"

@@ -24,6 +24,9 @@ pub struct ClientConfig {
     /// Whether to let the server cache query bodies so later pages of the
     /// same query send a short id instead of the whole body. Default: true.
     pub enable_query_cache: Option<bool>,
+    /// Whether to ask the server for zstd-compressed Arrow responses. Servers
+    /// without support ignore the request. Default: true.
+    pub enable_arrow_compression: Option<bool>,
 }
 
 impl From<ClientConfig> for RustClientConfig {
@@ -52,6 +55,9 @@ impl From<ClientConfig> for RustClientConfig {
                 .proactive_rate_limit_sleep
                 .unwrap_or(default.proactive_rate_limit_sleep),
             enable_query_cache: c.enable_query_cache.unwrap_or(default.enable_query_cache),
+            enable_arrow_compression: c
+                .enable_arrow_compression
+                .unwrap_or(default.enable_arrow_compression),
         }
     }
 }

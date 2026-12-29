@@ -96,6 +96,11 @@ export interface ClientConfig {
    * same query send a short id instead of the whole body. Default: true.
    */
   enableQueryCache?: boolean
+  /**
+   * Whether to ask the server for zstd-compressed Arrow responses. Servers
+   * without support ignore the request. Default: true.
+   */
+  enableArrowCompression?: boolean
 }
 
 /**

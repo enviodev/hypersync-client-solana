@@ -57,6 +57,9 @@ struct QueryIdState {
 const QUERY_CACHE_HEADER: &str = "x-hypersync-query-cache";
 /// Response header carrying the id of a cached body.
 const QUERY_ID_HEADER: &str = "x-hypersync-query-id";
+/// Request header asking the server to compress the Arrow data. The response
+/// framing is the same either way: each Arrow file declares its compression.
+const ARROW_COMPRESSION_HEADER: &str = "x-hypersync-arrow-compression";
 /// Distinct queries remembered per client; one entry is evicted past this.
 const MAX_QUERY_IDS: usize = 1024;
 /// Consecutive by-id misses after which a query stops using the cache for
@@ -311,9 +314,7 @@ impl Client {
         if let (Some(key), Some(id)) = (cache_key, known_id) {
             let url = format!("{}/query/arrow/by-id", self.inner.base_url);
             let resp = self
-                .inner
-                .http
-                .post(&url)
+                .post_arrow(&url)
                 .json(&QueryById {
                     query_id: &id,
                     from_slot: query.from_slot,
@@ -341,7 +342,7 @@ impl Client {
         }
 
         let url = format!("{}/query/arrow", self.inner.base_url);
-        let mut req = self.inner.http.post(&url).json(query);
+        let mut req = self.post_arrow(&url).json(query);
         if store {
             req = req.header(QUERY_CACHE_HEADER, "store");
         }
@@ -365,6 +366,16 @@ impl Client {
             ids.entry(*key).or_default().id = Some(id);
         }
         Ok(res)
+    }
+
+    /// A POST to one of the Arrow endpoints, asking for compression if enabled.
+    fn post_arrow(&self, url: &str) -> reqwest::RequestBuilder {
+        let req = self.inner.http.post(url);
+        if self.inner.config.enable_arrow_compression {
+            req.header(ARROW_COMPRESSION_HEADER, "zstd")
+        } else {
+            req
+        }
     }
 
     /// Records a by-id miss for `missed_id` and returns whether the fallback

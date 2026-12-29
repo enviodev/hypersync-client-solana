@@ -21,6 +21,9 @@ use crate::types::{ArrowResponseData, QueryResponse};
 /// in-memory window is empty). The guard segment was added in the Wave 2 API
 /// lock, together with the response-table renames; there is no back-compat
 /// parse of the pre-guard framing.
+///
+/// Each table's Arrow file declares whether its buffers are compressed, so
+/// compressed and uncompressed responses are both read here.
 pub fn decode_response(data: &[u8]) -> Result<QueryResponse> {
     let mut pos = 0;
     let response_bytes = data.len();
@@ -67,18 +70,23 @@ pub fn decode_response(data: &[u8]) -> Result<QueryResponse> {
         let reader = FileReader::try_new(cursor, None)
             .with_context(|| format!("open IPC reader for {}", name))?;
 
-        let mut combined: Option<RecordBatch> = None;
+        let mut batches: Vec<RecordBatch> = Vec::new();
         for batch_result in reader {
             let batch = batch_result.with_context(|| format!("read IPC batch for {}", name))?;
-            if batch.num_rows() == 0 {
-                continue;
+            if batch.num_rows() > 0 {
+                batches.push(batch);
             }
-            combined = Some(match combined {
-                None => batch,
-                Some(prev) => arrow::compute::concat_batches(&prev.schema(), &[prev, batch])
-                    .with_context(|| format!("concat batches for {}", name))?,
-            });
         }
+        // One concat for the whole table: joining batch by batch would copy the
+        // earlier rows again each time.
+        let combined = match batches.as_slice() {
+            [] => None,
+            [_] => batches.pop(),
+            [first, ..] => Some(
+                arrow::compute::concat_batches(&first.schema(), &batches)
+                    .with_context(|| format!("concat batches for {}", name))?,
+            ),
+        };
 
         let static_name: &'static str = hypersync_solana_schema::TABLE_NAMES
             .iter()
