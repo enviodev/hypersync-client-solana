@@ -27,6 +27,8 @@ says so, and are not retried. Stay on 0.3 until your server supports layout 2.
   it, so streams settle on larger slot ranges per request.
 - Decoding joins each table's batches once instead of once per batch, which was
   quadratic for responses with many small batches.
+- A response may hold several bundles back to back, each covering the next range
+  of slots. They are read as one response, and one that ends early is an error.
 
 ### Added
 

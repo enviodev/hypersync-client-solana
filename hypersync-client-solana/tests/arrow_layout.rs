@@ -228,3 +228,155 @@ async fn a_cut_response_is_an_error() {
     let client = client_of(vec![(layout, body)]).await;
     assert!(client.get_arrow(&query(10)).await.is_err());
 }
+
+fn guard(slot: u64) -> Vec<u8> {
+    let hash = "11111111111111111111111111111111";
+    serde_json::to_vec(&serde_json::json!({
+        "slot_number": slot,
+        "timestamp": 0,
+        "blockhash": hash,
+        "first_slot_number": 0,
+        "first_previous_blockhash": hash,
+    }))
+    .unwrap()
+}
+
+/// The fixture's bundle with another `next_slot`, a guard, and only the tables
+/// `keep` names.
+fn bundle(next_slot: u64, guard: &[u8], keep: impl Fn(&str) -> bool) -> Vec<u8> {
+    let fixture = zstd::decode_all(LAYOUT_2).unwrap();
+    let mut rest = &fixture[12..]; // next_slot, and a guard length of 0
+    let mut count = 0u32;
+    let mut tables = Vec::new();
+    for _ in 0..number(&mut rest, 4) {
+        let start = rest;
+        let len = number(&mut rest, 4);
+        let name = std::str::from_utf8(take(&mut rest, len)).unwrap();
+        let len = number(&mut rest, 8);
+        take(&mut rest, len);
+        if keep(name) {
+            count += 1;
+            tables.extend_from_slice(&start[..start.len() - rest.len()]);
+        }
+    }
+    let mut out = next_slot.to_le_bytes().to_vec();
+    out.extend_from_slice(&(guard.len() as u32).to_le_bytes());
+    out.extend_from_slice(guard);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&tables);
+    out
+}
+
+/// One zstd frame as a streaming server writes it: no size announced, and
+/// flushed after each part. Also returns the length at each flush.
+fn streamed(parts: &[Vec<u8>]) -> (Vec<u8>, Vec<usize>) {
+    use std::io::Write;
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+    let mut flushed = Vec::new();
+    for part in parts {
+        encoder.write_all(part).unwrap();
+        encoder.flush().unwrap();
+        flushed.push(encoder.get_ref().len());
+    }
+    let body = encoder.finish().unwrap();
+    assert!(matches!(
+        zstd::zstd_safe::get_frame_content_size(&body),
+        Ok(None)
+    ));
+    (body, flushed)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bundles_in_one_response_are_read_as_one() {
+    let parts = [
+        bundle(10, &guard(1), |_| true),
+        bundle(20, &guard(2), |name| name != "logs"),
+        // Slots without rows, and no guard: the earlier one still holds.
+        bundle(30, &[], |_| false),
+        bundle(30, &[], |_| true),
+    ];
+    let whole = zstd::bulk::compress(&parts.concat(), 1).unwrap();
+    for body in [whole, streamed(&parts).0] {
+        let bytes = body.len();
+        let client = client_of(vec![(Some("2"), body)]).await;
+        let resp = client.get(&query(30)).await.unwrap();
+        assert_eq!((resp.next_slot, resp.response_bytes), (30, bytes));
+        assert_eq!(resp.rollback_guard.as_ref().unwrap().slot_number, 2);
+        let expected: BTreeMap<_, _> = expected_rows()
+            .into_iter()
+            .map(|(name, rows)| {
+                let times = if name == "logs" { 2 } else { 3 };
+                (name, vec![rows; times].concat())
+            })
+            .collect();
+        assert_eq!(typed_rows(resp), expected);
+    }
+}
+
+/// Every way to end early or go wrong is an error, never a partial response.
+#[test]
+fn incomplete_or_inconsistent_bundles_are_errors() {
+    use hypersync_client_solana::arrow_reader::decode_response;
+    let error = |body: &[u8]| match decode_response(body) {
+        Ok(_) => panic!("read as whole"),
+        Err(e) => format!("{e:#}"),
+    };
+    let zip = |data: &[u8]| zstd::encode_all(data, 1).unwrap();
+    let first = bundle(10, &guard(1), |name| name == "blocks");
+    let second = bundle(20, &guard(2), |name| name == "blocks");
+    let both = [&first[..], &second].concat();
+    assert_eq!(decode_response(&zip(&both)).unwrap().next_slot, 20);
+
+    assert_eq!(error(&zip(&[])), "response holds no data");
+    for cut in first.len() + 1..both.len() {
+        let error = error(&zip(&both[..cut]));
+        assert!(error.contains("truncated"), "cut at {cut}: {error}");
+    }
+    let leftover = [&both[..], b"xyz"].concat();
+    assert_eq!(error(&zip(&leftover)), "truncated next slot");
+    let back = [&second[..], &first].concat();
+    assert_eq!(error(&zip(&back)), "next slot goes back from 20 to 10");
+
+    // Whole bundles, but the zstd frame has not ended.
+    let (body, flushed) = streamed(&[first, second]);
+    for cut in flushed {
+        assert!(error(&body[..cut]).contains("decompress"), "cut at {cut}");
+    }
+}
+
+/// Columns are joined by position, so bundles that order them differently must
+/// not be joined.
+#[test]
+fn bundles_with_different_columns_are_an_error() {
+    use arrow::array::{ArrayRef, UInt64Array};
+    use arrow::ipc::writer::StreamWriter;
+    use arrow::record_batch::RecordBatch;
+    let bundle = |names: [&str; 2]| {
+        let column = || Arc::new(UInt64Array::from(vec![1])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter(names.map(|name| (name, column()))).unwrap();
+        let mut ipc = Vec::new();
+        let mut writer = StreamWriter::try_new(&mut ipc, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        let mut out = vec![0; 12]; // next_slot, and no guard
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(b"blocks");
+        out.extend_from_slice(&(ipc.len() as u64).to_le_bytes());
+        out.extend_from_slice(&ipc);
+        out
+    };
+    let parts = [
+        bundle(["slot", "parent_slot"]),
+        bundle(["parent_slot", "slot"]),
+    ];
+    let body = zstd::encode_all(&parts.concat()[..], 1).unwrap();
+    let error = hypersync_client_solana::arrow_reader::decode_response(&body)
+        .err()
+        .expect("the columns differ");
+    assert!(
+        format!("{error:#}").contains("different columns"),
+        "{error:#}"
+    );
+}
