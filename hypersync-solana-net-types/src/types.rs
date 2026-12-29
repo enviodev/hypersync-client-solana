@@ -10,59 +10,30 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Error parsing a base58 value into one of the fixed-size byte newtypes.
+/// Error parsing text into one of the fixed-size byte newtypes: it isn't
+/// base58, or holds another number of bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ParseBase58Error {
     /// The type being parsed, e.g. "Address".
     pub ty: &'static str,
     /// Expected byte length after decoding.
     pub expected_len: usize,
-    kind: ParseBase58ErrorKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ParseBase58ErrorKind {
-    Decode,
-    Len(usize),
+    /// The text that was refused.
+    pub text: String,
 }
 
 impl fmt::Display for ParseBase58Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.kind {
-            ParseBase58ErrorKind::Decode => {
-                write!(f, "{}: invalid base58", self.ty)
-            }
-            ParseBase58ErrorKind::Len(got) => write!(
-                f,
-                "{}: decoded to {} bytes, expected {}",
-                self.ty, got, self.expected_len
-            ),
-        }
+        write!(
+            f,
+            "{:?} is not a valid {}: expected base58 text of {} bytes",
+            self.text, self.ty, self.expected_len
+        )
     }
 }
 
 impl std::error::Error for ParseBase58Error {}
-
-/// Decodes any base58 text, to say why `five8` refused it: `five8` doesn't
-/// report how many bytes a text of the wrong length holds.
-#[cold]
-fn decode_any_length<const N: usize>(
-    s: &str,
-    ty: &'static str,
-) -> Result<[u8; N], ParseBase58Error> {
-    let mut bytes = [0u8; N];
-    let kind = match bs58::decode(s).onto(&mut bytes[..]) {
-        Ok(written) if written == N => return Ok(bytes),
-        Ok(written) => ParseBase58ErrorKind::Len(written),
-        Err(bs58::decode::Error::BufferTooSmall) => ParseBase58ErrorKind::Len(usize::MAX),
-        Err(_) => ParseBase58ErrorKind::Decode,
-    };
-    Err(ParseBase58Error {
-        ty,
-        expected_len: N,
-        kind,
-    })
-}
 
 macro_rules! base58_newtype {
     ($(#[$doc:meta])* $name:ident, $len:literal, $encode:path, $decode:path, $max_text_len:path) => {
@@ -111,7 +82,11 @@ macro_rules! base58_newtype {
                 let mut bytes = [0u8; $len];
                 match $decode(s, &mut bytes) {
                     Ok(()) => Ok(Self(bytes)),
-                    Err(_) => decode_any_length(s, stringify!($name)).map(Self),
+                    Err(_) => Err(ParseBase58Error {
+                        ty: stringify!($name),
+                        expected_len: $len,
+                        text: s.to_owned(),
+                    }),
                 }
             }
         }
@@ -397,18 +372,9 @@ mod tests {
         }
     }
 
-    /// What parsing `text` as `N` bytes gave when bs58 alone did it.
-    fn parse_with_bs58<const N: usize>(text: &str, ty: &str) -> Result<[u8; N], String> {
-        let mut bytes = [0u8; N];
-        match bs58::decode(text).onto(&mut bytes[..]) {
-            Ok(len) if len == N => Ok(bytes),
-            Ok(len) => Err(format!("{ty}: decoded to {len} bytes, expected {N}")),
-            Err(bs58::decode::Error::BufferTooSmall) => Err(format!(
-                "{ty}: decoded to {} bytes, expected {N}",
-                usize::MAX
-            )),
-            Err(_) => Err(format!("{ty}: invalid base58")),
-        }
+    /// `text` as `N` bytes, or `None` when it isn't base58 of that many.
+    fn decode_with_bs58<const N: usize>(text: &str) -> Option<[u8; N]> {
+        bs58::decode(text).into_vec().ok()?.try_into().ok()
     }
 
     #[test]
@@ -459,29 +425,34 @@ mod tests {
         for text in &texts {
             assert_eq!(
                 (
-                    text.parse().map(|Address(b)| b).map_err(|e| e.to_string()),
-                    text.parse().map(|Hash(b)| b).map_err(|e| e.to_string()),
-                    text.parse()
-                        .map(|Signature(b)| b)
-                        .map_err(|e| e.to_string()),
+                    text.parse().ok().map(|Address(bytes)| bytes),
+                    text.parse().ok().map(|Hash(bytes)| bytes),
+                    text.parse().ok().map(|Signature(bytes)| bytes),
                 ),
                 (
-                    parse_with_bs58::<32>(text, "Address"),
-                    parse_with_bs58::<32>(text, "Hash"),
-                    parse_with_bs58::<64>(text, "Signature"),
+                    decode_with_bs58(text),
+                    decode_with_bs58(text),
+                    decode_with_bs58(text)
                 ),
                 "{text:?}"
             );
         }
-        let errors = ["", "0", "1", &"z".repeat(50)]
-            .map(|text| text.parse::<Address>().unwrap_err().to_string());
+    }
+
+    #[test]
+    fn a_parse_error_names_the_text_and_what_was_expected() {
         assert_eq!(
-            errors,
             [
-                "Address: decoded to 0 bytes, expected 32".to_string(),
-                "Address: invalid base58".to_string(),
-                "Address: decoded to 1 bytes, expected 32".to_string(),
-                format!("Address: decoded to {} bytes, expected 32", usize::MAX),
+                "payer".parse::<Address>().unwrap_err().to_string(),
+                "".parse::<Hash>().unwrap_err().to_string(),
+                serde_json::from_str::<Signature>("\"0OIl\"")
+                    .unwrap_err()
+                    .to_string(),
+            ],
+            [
+                "\"payer\" is not a valid Address: expected base58 text of 32 bytes",
+                "\"\" is not a valid Hash: expected base58 text of 32 bytes",
+                "\"0OIl\" is not a valid Signature: expected base58 text of 64 bytes",
             ]
         );
     }

@@ -10,8 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `Address`, `Hash` and `Signature` convert to and from base58 with `five8`
-  instead of `bs58`, several times faster. The accepted texts and the errors
-  are the same.
+  instead of `bs58`, several times faster. The accepted texts are the same.
+- **Breaking:** `ParseBase58Error` has one message, which quotes the refused
+  text: `"payer" is not a valid Address: expected base58 text of 32 bytes`. It
+  no longer tells invalid characters from a wrong length. The struct has a new
+  `text` field and is `#[non_exhaustive]`.
+- `bs58` is no longer a dependency.
 
 ## [0.3.0] - 2026-11-05
 
