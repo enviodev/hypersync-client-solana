@@ -802,7 +802,6 @@ dependencies = [
  "arrow",
  "borsh",
  "bs58",
- "futures",
  "http",
  "hypersync-solana-net-types",
  "hypersync-solana-schema",
