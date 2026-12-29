@@ -10,41 +10,32 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Error parsing a base58 value into one of the fixed-size byte newtypes.
+/// Error parsing text into one of the fixed-size byte newtypes: it isn't
+/// base58, or holds another number of bytes. It leaves the text out: that may
+/// be a private key pasted by mistake.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ParseBase58Error {
     /// The type being parsed, e.g. "Address".
     pub ty: &'static str,
     /// Expected byte length after decoding.
     pub expected_len: usize,
-    kind: ParseBase58ErrorKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ParseBase58ErrorKind {
-    Decode,
-    Len(usize),
 }
 
 impl fmt::Display for ParseBase58Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.kind {
-            ParseBase58ErrorKind::Decode => {
-                write!(f, "{}: invalid base58", self.ty)
-            }
-            ParseBase58ErrorKind::Len(got) => write!(
-                f,
-                "{}: decoded to {} bytes, expected {}",
-                self.ty, got, self.expected_len
-            ),
-        }
+        write!(
+            f,
+            "invalid {}: expected base58 text of {} bytes",
+            self.ty, self.expected_len
+        )
     }
 }
 
 impl std::error::Error for ParseBase58Error {}
 
 macro_rules! base58_newtype {
-    ($(#[$doc:meta])* $name:ident, $len:literal) => {
+    ($(#[$doc:meta])* $name:ident, $len:literal, $encode:path, $decode:path, $max_text_len:path) => {
         $(#[$doc])*
         #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub struct $name(pub [u8; $len]);
@@ -71,7 +62,9 @@ macro_rules! base58_newtype {
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&bs58::encode(&self.0).into_string())
+                let mut text = [0u8; $max_text_len];
+                let len = usize::from($encode(&self.0, &mut text));
+                f.write_str(std::str::from_utf8(&text[..len]).expect("base58 is ASCII"))
             }
         }
 
@@ -86,26 +79,10 @@ macro_rules! base58_newtype {
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
                 let mut bytes = [0u8; $len];
-                let written =
-                    bs58::decode(s)
-                        .onto(&mut bytes[..])
-                        .map_err(|e| ParseBase58Error {
-                            ty: stringify!($name),
-                            expected_len: $len,
-                            kind: match e {
-                                bs58::decode::Error::BufferTooSmall => {
-                                    ParseBase58ErrorKind::Len(usize::MAX)
-                                }
-                                _ => ParseBase58ErrorKind::Decode,
-                            },
-                        })?;
-                if written != $len {
-                    return Err(ParseBase58Error {
-                        ty: stringify!($name),
-                        expected_len: $len,
-                        kind: ParseBase58ErrorKind::Len(written),
-                    });
-                }
+                $decode(s, &mut bytes).map_err(|_| ParseBase58Error {
+                    ty: stringify!($name),
+                    expected_len: $len,
+                })?;
                 Ok(Self(bytes))
             }
         }
@@ -128,18 +105,27 @@ macro_rules! base58_newtype {
 base58_newtype!(
     /// A 32-byte Solana account address (pubkey), base58 on the wire.
     Address,
-    32
+    32,
+    five8::encode_32,
+    five8::decode_32,
+    five8::BASE58_ENCODED_32_MAX_LEN
 );
 base58_newtype!(
     /// A 32-byte hash (blockhash / recent_blockhash), base58 on the wire.
     Hash,
-    32
+    32,
+    five8::encode_32,
+    five8::decode_32,
+    five8::BASE58_ENCODED_32_MAX_LEN
 );
 base58_newtype!(
     /// A 64-byte ed25519 transaction signature (also the transaction id),
     /// base58 on the wire.
     Signature,
-    64
+    64,
+    five8::encode_64,
+    five8::decode_64,
+    five8::BASE58_ENCODED_64_MAX_LEN
 );
 
 /// Reorg guard attached to query responses: the server's current in-memory
@@ -333,10 +319,132 @@ mod tests {
         assert!(s.parse::<Address>().is_err());
     }
 
+    /// `N` bytes to compare with bs58: `1` and `0xff` after every possible
+    /// number of leading zeros, all zeros included, and pseudo-random ones.
+    fn sample_values<const N: usize>() -> Vec<[u8; N]> {
+        let mut values = Vec::new();
+        for fill in [1, 0xff] {
+            for zeros in 0..=N {
+                values.push(std::array::from_fn(|i| if i < zeros { 0 } else { fill }));
+            }
+        }
+        let mut state = 1u64;
+        for _ in 0..20_000 {
+            values.push(std::array::from_fn(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 56) as u8
+            }));
+        }
+        values
+    }
+
     #[test]
-    fn invalid_base58_errors() {
-        // '0', 'I', 'O', 'l' are not in the base58 alphabet.
-        assert!("0OIl".parse::<Address>().is_err());
+    fn values_convert_as_with_bs58() {
+        for bytes in sample_values::<32>() {
+            let text = bs58::encode(bytes).into_string();
+            assert_eq!(
+                (Address(bytes).to_string(), text.parse()),
+                (text.clone(), Ok(Address(bytes)))
+            );
+            assert_eq!(
+                (Hash(bytes).to_string(), text.parse()),
+                (text, Ok(Hash(bytes)))
+            );
+        }
+        for bytes in sample_values::<64>() {
+            let text = bs58::encode(bytes).into_string();
+            assert_eq!(
+                (Signature(bytes).to_string(), text.parse()),
+                (text, Ok(Signature(bytes)))
+            );
+        }
+    }
+
+    /// `text` as `N` bytes, or `None` when it isn't base58 of that many.
+    fn decode_with_bs58<const N: usize>(text: &str) -> Option<[u8; N]> {
+        bs58::decode(text).into_vec().ok()?.try_into().ok()
+    }
+
+    #[test]
+    fn any_text_is_accepted_or_rejected_as_with_bs58() {
+        let mut texts: Vec<String> = [
+            "",
+            "0",
+            "O",
+            "I",
+            "l",
+            " ",
+            "!",
+            "\0",
+            "é",
+            "1111111111111111111111111111111é",
+        ]
+        .map(String::from)
+        .to_vec();
+        // Every length around the valid ones, from the lowest digit, the
+        // highest, and one after a leading zero.
+        for len in 1..=100 {
+            texts.push("1".repeat(len));
+            texts.push("z".repeat(len));
+            texts.push(format!("1{}", "z".repeat(len)));
+            texts.push(format!("{}0", "z".repeat(len)));
+        }
+        for len in [0, 1, 31, 33, 63, 65, 66] {
+            texts.push(bs58::encode(vec![0xff; len]).into_string());
+            texts.push(bs58::encode(vec![1; len]).into_string());
+        }
+        // The first values past 32 and 64 bytes, as long as a valid text.
+        for len in [33, 65] {
+            let mut bytes = vec![0; len];
+            bytes[0] = 1;
+            texts.push(bs58::encode(bytes).into_string());
+        }
+        // A valid text with one character replaced, or space around it.
+        for valid in [Address([7; 32]).to_string(), Signature([7; 64]).to_string()] {
+            for position in 0..valid.len() {
+                let mut text = valid.clone();
+                text.replace_range(position..=position, "0");
+                texts.push(text);
+            }
+            texts.push(format!(" {valid}"));
+            texts.push(format!("{valid}\n"));
+        }
+
+        for text in &texts {
+            assert_eq!(
+                (
+                    text.parse().ok().map(|Address(bytes)| bytes),
+                    text.parse().ok().map(|Hash(bytes)| bytes),
+                    text.parse().ok().map(|Signature(bytes)| bytes),
+                ),
+                (
+                    decode_with_bs58(text),
+                    decode_with_bs58(text),
+                    decode_with_bs58(text)
+                ),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_parse_error_says_what_was_expected_and_not_the_text() {
+        assert_eq!(
+            [
+                "payer".parse::<Address>().unwrap_err().to_string(),
+                "".parse::<Hash>().unwrap_err().to_string(),
+                serde_json::from_str::<Signature>("\"0OIl\"")
+                    .unwrap_err()
+                    .to_string(),
+            ],
+            [
+                "invalid Address: expected base58 text of 32 bytes",
+                "invalid Hash: expected base58 text of 32 bytes",
+                "invalid Signature: expected base58 text of 64 bytes",
+            ]
+        );
     }
 
     #[test]

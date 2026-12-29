@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `Address`, `Hash` and `Signature` convert to and from base58 with `five8`
+  instead of `bs58`, several times faster. The accepted texts are the same.
+- The message of `ParseBase58Error` is now `invalid Address: expected base58 text
+  of 32 bytes`, whether a character is invalid or the length is wrong.
+- Node: an invalid address or signature in a filter is reported by its position,
+  such as `executing_account[1]`, and no longer quoted. It may be a private key
+  pasted by mistake.
+- `bs58` is no longer a dependency, nor are `borsh` and `futures`, which the client
+  crate did not use.
+- `hypersync-client-solana` and `hypersync-solana-schema` declare Rust 1.85, the
+  version `arrow` 57 already needed. `hypersync-solana-net-types` stays at 1.75.
+
 ## [0.3.0] - 2026-11-05
 
 ### Added

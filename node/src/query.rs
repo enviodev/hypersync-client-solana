@@ -154,16 +154,16 @@ where
 
 /// Parse a list of base58 strings into a typed value list (Address /
 /// Signature / LogKind). Malformed entries error fail-fast with the filter
-/// field named, rather than silently matching nothing.
+/// field and position named, rather than silently matching nothing. The value
+/// is left out: it may be a private key pasted by mistake.
 fn parse_list<T: FromStr>(name: &str, vals: Option<Vec<String>>) -> Result<Vec<T>>
 where
     T::Err: std::fmt::Display,
 {
     vals.unwrap_or_default()
-        .into_iter()
-        .map(|s| {
-            T::from_str(&s).map_err(|e| anyhow::anyhow!("invalid {} value '{}': {}", name, s, e))
-        })
+        .iter()
+        .enumerate()
+        .map(|(i, s)| s.parse().map_err(|e| anyhow::anyhow!("{name}[{i}]: {e}")))
         .collect()
 }
 
@@ -344,5 +344,27 @@ impl TryFrom<SolanaQuery> for RsSolanaQuery {
             max_num_logs: q.max_num_logs.map(|v| v.max(0) as usize),
             max_num_account_activity,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_filter_value_is_located_and_not_shown() {
+        let wallet = "So11111111111111111111111111111111111111112".to_string();
+        // As long as a Solana private key in base58.
+        let private_key = "z".repeat(88);
+        let error = RsInstructionSelection::try_from(InstructionSelection {
+            executing_account: Some(vec![wallet, private_key]),
+            ..Default::default()
+        })
+        .err()
+        .map(|error| format!("{error:#}"));
+        assert_eq!(
+            error.as_deref(),
+            Some("executing_account[1]: invalid Address: expected base58 text of 32 bytes")
+        );
     }
 }

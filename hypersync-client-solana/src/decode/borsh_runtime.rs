@@ -14,6 +14,7 @@
 //! - `Bytes` (`Vec<u8>`) renders as `0x`-prefixed lowercase hex.
 
 use super::schema::{DecodeError, DefinedTypes, FieldType, NamedField};
+use hypersync_solana_net_types::types::Address;
 use serde_json::{Map, Value};
 
 /// Slice `N` bytes off the front of `*buf` (advancing the cursor) and return
@@ -137,7 +138,7 @@ pub fn decode_field(
 
         FieldType::Pubkey => {
             let bytes = take_arr::<32>(buf, "pubkey")?;
-            Ok(Value::String(bs58::encode(bytes).into_string()))
+            Ok(Value::String(Address(bytes).to_string()))
         }
 
         FieldType::Option(inner) => match take_arr::<1>(buf, "option tag")?[0] {
@@ -164,7 +165,7 @@ pub fn decode_field(
             // exception is documented as a known limitation.
             if matches!(**inner, FieldType::U8) && *len == 32 {
                 let bytes = take_arr::<32>(buf, "array<u8;32>")?;
-                return Ok(Value::String(bs58::encode(bytes).into_string()));
+                return Ok(Value::String(Address(bytes).to_string()));
             }
             let mut out = Vec::with_capacity(*len);
             for _ in 0..*len {
