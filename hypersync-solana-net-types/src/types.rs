@@ -296,6 +296,28 @@ impl TokenState {
             TokenState::Persisted => "persisted",
         }
     }
+
+    /// The code of this state in Arrow layout 2.
+    pub fn code(self) -> u8 {
+        match self {
+            TokenState::NotAToken => 0,
+            TokenState::Opened => 1,
+            TokenState::Closed => 2,
+            TokenState::Persisted => 3,
+        }
+    }
+
+    /// The state an Arrow layout 2 code stands for; `None` for an unknown code.
+    pub fn from_code(code: u8) -> Option<Self> {
+        [
+            TokenState::NotAToken,
+            TokenState::Opened,
+            TokenState::Closed,
+            TokenState::Persisted,
+        ]
+        .into_iter()
+        .find(|state| state.code() == code)
+    }
 }
 
 impl fmt::Display for TokenState {
@@ -317,6 +339,23 @@ mod tests {
         assert_eq!(json, format!("\"{s}\""));
         let back: Address = serde_json::from_str(&json).unwrap();
         assert_eq!(back, a);
+    }
+
+    #[test]
+    fn token_state_codes_are_fixed() {
+        let codes: Vec<_> = (0..5)
+            .map(|code| TokenState::from_code(code).map(|s| (s.as_str(), s.code())))
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                Some(("not_a_token", 0)),
+                Some(("opened", 1)),
+                Some(("closed", 2)),
+                Some(("persisted", 3)),
+                None
+            ]
+        );
     }
 
     #[test]

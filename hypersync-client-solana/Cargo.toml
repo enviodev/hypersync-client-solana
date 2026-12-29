@@ -13,7 +13,7 @@ categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
 anyhow = "1"
-arrow = { version = "57", features = ["ipc_compression"] }
+arrow = { version = "57", features = ["ipc"] }
 borsh = "1"
 bs58 = "0.5"
 futures = "0.3"
@@ -23,6 +23,7 @@ sha2 = "0.10"
 thiserror = "1"
 tokio = { version = "1", features = ["time", "sync", "rt"] }
 tracing = "0.1"
+zstd = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 
 hypersync-solana-net-types = { path = "../hypersync-solana-net-types", version = "0.3.0" }

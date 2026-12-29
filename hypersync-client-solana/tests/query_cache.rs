@@ -32,8 +32,8 @@ enum Mode {
 struct Seen {
     path: String,
     store: bool,
-    /// Value of the Arrow compression header, if sent.
-    compression: Option<String>,
+    /// Value of the Arrow layout header, if sent.
+    layout: Option<String>,
     body: serde_json::Value,
 }
 
@@ -93,9 +93,9 @@ async fn spawn_server(mode: Mode) -> (String, Arc<Mutex<Vec<Seen>>>) {
             let store = head
                 .lines()
                 .any(|l| l.trim() == "x-hypersync-query-cache: store");
-            let compression = head
+            let layout = head
                 .lines()
-                .find_map(|l| l.strip_prefix("x-hypersync-arrow-compression:"))
+                .find_map(|l| l.strip_prefix("x-hypersync-arrow-layout:"))
                 .map(|v| v.trim().to_owned());
             let body: serde_json::Value =
                 serde_json::from_slice(&buf[body_start..]).unwrap_or_default();
@@ -105,7 +105,7 @@ async fn spawn_server(mode: Mode) -> (String, Arc<Mutex<Vec<Seen>>>) {
                 seen.push(Seen {
                     path: path.clone(),
                     store,
-                    compression,
+                    layout,
                     body,
                 });
                 seen.iter().filter(|s| s.path.ends_with("/by-id")).count()
@@ -296,15 +296,15 @@ async fn disabled_cache_sends_no_store_header() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn full_and_by_id_requests_ask_for_zstd_unless_opted_out() {
-    for (enable_arrow_compression, expected) in [(None, Some("zstd")), (Some(false), None)] {
+async fn full_and_by_id_requests_ask_for_layout_2_unless_opted_out() {
+    for (enable_arrow_layout_2, expected) in [(None, Some("2")), (Some(false), None)] {
         let (url, seen) = spawn_server(Mode::Caching).await;
         let mut config = ClientConfig {
             url,
             ..Default::default()
         };
-        if let Some(enable) = enable_arrow_compression {
-            config.enable_arrow_compression = enable;
+        if let Some(enable) = enable_arrow_layout_2 {
+            config.enable_arrow_layout_2 = enable;
         }
         let client = Client::new(config).unwrap();
         for from in [0, 10] {
@@ -313,7 +313,7 @@ async fn full_and_by_id_requests_ask_for_zstd_unless_opted_out() {
         let seen = seen.lock().unwrap();
         let sent: Vec<_> = seen
             .iter()
-            .map(|s| (s.path.as_str(), s.compression.as_deref()))
+            .map(|s| (s.path.as_str(), s.layout.as_deref()))
             .collect();
         assert_eq!(
             sent,

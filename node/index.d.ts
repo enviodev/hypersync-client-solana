@@ -97,10 +97,10 @@ export interface ClientConfig {
    */
   enableQueryCache?: boolean
   /**
-   * Whether to ask the server for zstd-compressed Arrow responses. Servers
-   * without support ignore the request. Default: true.
+   * Whether to ask the server for Arrow layout 2, a compact encoding of the
+   * same data. Servers without support ignore the request. Default: true.
    */
-  enableArrowCompression?: boolean
+  enableArrowLayout2?: boolean
 }
 
 /**

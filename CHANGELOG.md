@@ -9,16 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- zstd-compressed Arrow responses: `/query/arrow` and `/query/arrow/by-id`
-  requests carry `x-hypersync-arrow-compression: zstd`, and compressed and
-  uncompressed responses decode to the same data. Servers without support
-  ignore the header. On by default; opt out with
-  `ClientConfig::enable_arrow_compression = false` (Node:
-  `enableArrowCompression`).
+- Arrow layout 2: `/query/arrow` and `/query/arrow/by-id` requests carry
+  `x-hypersync-arrow-layout: 2`, which asks the server for a compact,
+  zstd-compressed encoding of the same data. Public types and values do not
+  change: typed rows are read from it directly, and the Arrow methods return
+  the same column types as before. Servers without support ignore the header.
+  On by default; opt out with `ClientConfig::enable_arrow_layout_2 = false`
+  (Node: `enableArrowLayout2`).
+- `TokenState::code` and `TokenState::from_code`, the layout 2 codes.
 
 ### Changed
 
-- `response_bytes` counts bytes received, so it is smaller for a compressed
+- `response_bytes` counts bytes received, so it is smaller for a layout 2
   response. `StreamConfig::response_bytes_floor` / `response_bytes_ceiling`
   compare against it, so streams settle on larger slot ranges per request.
 - Decoding joins each table's batches once instead of once per batch, which

@@ -2,6 +2,7 @@ pub mod arrow_reader;
 pub mod config;
 pub mod decode;
 pub mod from_arrow;
+mod layout2;
 pub mod rate_limit;
 pub mod simple_types;
 pub mod stream;
@@ -57,9 +58,6 @@ struct QueryIdState {
 const QUERY_CACHE_HEADER: &str = "x-hypersync-query-cache";
 /// Response header carrying the id of a cached body.
 const QUERY_ID_HEADER: &str = "x-hypersync-query-id";
-/// Request header asking the server to compress the Arrow data. The response
-/// framing is the same either way: each Arrow file declares its compression.
-const ARROW_COMPRESSION_HEADER: &str = "x-hypersync-arrow-compression";
 /// Distinct queries remembered per client; one entry is evicted past this.
 const MAX_QUERY_IDS: usize = 1024;
 /// Consecutive by-id misses after which a query stops using the cache for
@@ -89,6 +87,22 @@ struct QueryById<'a> {
     query_id: &'a str,
     from_slot: u64,
     to_slot: Option<u64>,
+}
+
+/// Column types of a fetched page.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Columns {
+    /// Those of `hypersync_solana_schema`, whatever the server sent.
+    Schema,
+    /// As sent, for [`from_arrow`], which reads both.
+    AsSent,
+}
+
+/// A successful query response, not decoded yet.
+struct RawResponse {
+    body: Vec<u8>,
+    rate_limit: RateLimitInfo,
+    layout2: bool,
 }
 
 /// Outcome of a single query POST, before retry logic.
@@ -172,13 +186,29 @@ impl Client {
         &self,
         query: &SolanaQuery,
     ) -> Result<QueryResponseWithRateLimit<QueryResponse>> {
-        let (resp_bytes, rate_limit) = self.post_with_retry(query).await.context("query arrow")?;
+        self.get_page(query, Columns::Schema).await
+    }
 
-        let response =
-            arrow_reader::decode_response(&resp_bytes).context("decode arrow response")?;
+    pub(crate) async fn get_page(
+        &self,
+        query: &SolanaQuery,
+        columns: Columns,
+    ) -> Result<QueryResponseWithRateLimit<QueryResponse>> {
+        let raw = self.post_with_retry(query).await.context("query arrow")?;
+
+        let response = if raw.layout2 {
+            layout2::decode_response(&raw.body).and_then(|mut resp| {
+                if columns == Columns::Schema {
+                    layout2::to_layout_1(&mut resp)?;
+                }
+                Ok(resp)
+            })
+        } else {
+            arrow_reader::decode_response(&raw.body)
+        };
         Ok(QueryResponseWithRateLimit {
-            response,
-            rate_limit,
+            response: response.context("decode arrow response")?,
+            rate_limit: raw.rate_limit,
         })
     }
 
@@ -192,7 +222,7 @@ impl Client {
         &self,
         query: &SolanaQuery,
     ) -> Result<QueryResponseWithRateLimit<SolanaResponse>> {
-        let result = self.get_arrow_with_rate_limit(query).await?;
+        let result = self.get_page(query, Columns::AsSent).await?;
         Ok(QueryResponseWithRateLimit {
             response: decode_response_tables(result.response)?,
             rate_limit: result.rate_limit,
@@ -265,8 +295,7 @@ impl Client {
     /// Like [`Client::get_arrow`], but decodes the Arrow tables into the
     /// `Vec<T>` shapes in [`crate::simple_types`].
     pub async fn get(&self, query: &SolanaQuery) -> Result<SolanaResponse> {
-        let arrow = self.get_arrow(query).await?;
-        decode_response_tables(arrow)
+        Ok(self.get_with_rate_limit(query).await?.response)
     }
 
     /// Execute a query that may span many server responses, paginating
@@ -278,8 +307,16 @@ impl Client {
         query: SolanaQuery,
         config: StreamConfig,
     ) -> Result<SolanaResponse> {
-        let arrow = self.collect_arrow(query, config).await?;
-        decode_response_tables(arrow)
+        let mut pages = stream::stream_pages(self.clone(), query, config, Columns::AsSent);
+        let mut acc: Option<SolanaResponse> = None;
+        while let Some(page) = pages.recv().await {
+            let page = decode_response_tables(page?)?;
+            match &mut acc {
+                None => acc = Some(page),
+                Some(acc) => append_page(acc, page),
+            }
+        }
+        acc.ok_or_else(|| anyhow::anyhow!("no data returned"))
     }
 
     /// Executes the query POST once. 429 responses become
@@ -295,7 +332,7 @@ impl Client {
         &self,
         query: &SolanaQuery,
         cache_key: Option<&QueryCacheKey>,
-    ) -> std::result::Result<(Vec<u8>, RateLimitInfo), PostError> {
+    ) -> std::result::Result<RawResponse, PostError> {
         let (known_id, use_cache) = match cache_key {
             Some(key) => {
                 let ids = self.lock_query_ids();
@@ -368,11 +405,11 @@ impl Client {
         Ok(res)
     }
 
-    /// A POST to one of the Arrow endpoints, asking for compression if enabled.
+    /// A POST to one of the Arrow endpoints, asking for layout 2 if enabled.
     fn post_arrow(&self, url: &str) -> reqwest::RequestBuilder {
         let req = self.inner.http.post(url);
-        if self.inner.config.enable_arrow_compression {
-            req.header(ARROW_COMPRESSION_HEADER, "zstd")
+        if self.inner.config.enable_arrow_layout_2 {
+            req.header(layout2::HEADER, layout2::HEADER_VALUE)
         } else {
             req
         }
@@ -403,7 +440,7 @@ impl Client {
     /// A 429 sleeps until the window resets and retries; other transient errors
     /// use the generic exponential back-off. Once the retries are spent, the
     /// caller receives the accumulated attempt errors.
-    async fn post_with_retry(&self, query: &SolanaQuery) -> Result<(Vec<u8>, RateLimitInfo)> {
+    async fn post_with_retry(&self, query: &SolanaQuery) -> Result<RawResponse> {
         let cfg = &self.inner.config;
         let mut err = anyhow::anyhow!("");
 
@@ -427,9 +464,9 @@ impl Client {
 
         for attempt in 0..=cfg.max_num_retries {
             match self.post_once(query, cache_key.as_ref()).await {
-                Ok((bytes, rate_limit)) => {
-                    self.update_rate_limit_state(&rate_limit);
-                    return Ok((bytes, rate_limit));
+                Ok(raw) => {
+                    self.update_rate_limit_state(&raw.rate_limit);
+                    return Ok(raw);
                 }
                 Err(PostError::RateLimited(rate_limit)) => {
                     self.update_rate_limit_state(&rate_limit);
@@ -580,8 +617,14 @@ impl Client {
 /// non-success status an error carrying the body.
 async fn read_query_response(
     resp: reqwest::Response,
-) -> std::result::Result<(Vec<u8>, RateLimitInfo), PostError> {
+) -> std::result::Result<RawResponse, PostError> {
     let status = resp.status();
+    // What the server sent decides, not what was asked for: it may not know
+    // layout 2, or not be able to use it for this response.
+    let layout2 = resp
+        .headers()
+        .get(layout2::HEADER)
+        .is_some_and(|v| v == layout2::HEADER_VALUE);
     let rate_limit = RateLimitInfo::from_response(&resp);
 
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -599,7 +642,26 @@ async fn read_query_response(
         .bytes()
         .await
         .map_err(|e| PostError::Other(anyhow::Error::from(e).context("read response body")))?;
-    Ok((bytes.to_vec(), rate_limit))
+    Ok(RawResponse {
+        body: bytes.to_vec(),
+        rate_limit,
+        layout2,
+    })
+}
+
+/// Append a later page, merging as [`Client::collect_arrow`] does.
+fn append_page(acc: &mut SolanaResponse, page: SolanaResponse) {
+    acc.next_slot = page.next_slot;
+    acc.response_bytes += page.response_bytes;
+    if page.rollback_guard.is_some() {
+        acc.rollback_guard = page.rollback_guard;
+    }
+    acc.blocks.extend(page.blocks);
+    acc.transactions.extend(page.transactions);
+    acc.instruction_calls.extend(page.instruction_calls);
+    acc.logs.extend(page.logs);
+    acc.account_activity.extend(page.account_activity);
+    acc.rewards.extend(page.rewards);
 }
 
 fn decode_response_tables(arrow: QueryResponse) -> Result<SolanaResponse> {

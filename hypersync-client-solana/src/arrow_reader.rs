@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use anyhow::{Context, Result};
-use arrow::ipc::reader::FileReader;
+use arrow::ipc::reader::{FileReader, StreamReader};
 use arrow::record_batch::RecordBatch;
 
 use crate::types::{ArrowResponseData, QueryResponse};
@@ -21,10 +21,36 @@ use crate::types::{ArrowResponseData, QueryResponse};
 /// in-memory window is empty). The guard segment was added in the Wave 2 API
 /// lock, together with the response-table renames; there is no back-compat
 /// parse of the pre-guard framing.
-///
-/// Each table's Arrow file declares whether its buffers are compressed, so
-/// compressed and uncompressed responses are both read here.
 pub fn decode_response(data: &[u8]) -> Result<QueryResponse> {
+    decode_bundle(data, read_ipc_file)
+}
+
+pub(crate) fn read_ipc_file(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
+    let reader = FileReader::try_new(Cursor::new(ipc), None).context("open IPC file")?;
+    collect_rows(reader)
+}
+
+pub(crate) fn read_ipc_stream(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
+    let reader = StreamReader::try_new(Cursor::new(ipc), None).context("open IPC stream")?;
+    collect_rows(reader)
+}
+
+/// The batches that have rows.
+fn collect_rows(
+    reader: impl Iterator<Item = Result<RecordBatch, arrow::error::ArrowError>>,
+) -> Result<Vec<RecordBatch>> {
+    reader
+        .filter(|batch| !matches!(batch, Ok(b) if b.num_rows() == 0))
+        .collect::<Result<_, _>>()
+        .context("read IPC batch")
+}
+
+/// Decode the framing documented on [`decode_response`], reading each table's
+/// Arrow data with `read_table`.
+pub(crate) fn decode_bundle(
+    data: &[u8],
+    read_table: impl Fn(&[u8]) -> Result<Vec<RecordBatch>>,
+) -> Result<QueryResponse> {
     let mut pos = 0;
     let response_bytes = data.len();
 
@@ -66,17 +92,7 @@ pub fn decode_response(data: &[u8]) -> Result<QueryResponse> {
         let ipc_data = &data[pos..pos + ipc_len];
         pos += ipc_len;
 
-        let cursor = Cursor::new(ipc_data);
-        let reader = FileReader::try_new(cursor, None)
-            .with_context(|| format!("open IPC reader for {}", name))?;
-
-        let mut batches: Vec<RecordBatch> = Vec::new();
-        for batch_result in reader {
-            let batch = batch_result.with_context(|| format!("read IPC batch for {}", name))?;
-            if batch.num_rows() > 0 {
-                batches.push(batch);
-            }
-        }
+        let mut batches = read_table(ipc_data).with_context(|| format!("read {name}"))?;
         // One concat for the whole table: joining batch by batch would copy the
         // earlier rows again each time.
         let combined = match batches.as_slice() {
