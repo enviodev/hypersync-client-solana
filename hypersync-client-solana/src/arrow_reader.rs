@@ -1,58 +1,33 @@
 use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
-use anyhow::{Context, Result};
-use arrow::ipc::reader::{FileReader, StreamReader};
+use anyhow::{anyhow, ensure, Context, Result};
+use arrow::ipc::reader::StreamReader;
 use arrow::record_batch::RecordBatch;
 
 use crate::types::{ArrowResponseData, QueryResponse};
 
-/// Decode a binary Arrow IPC bundle from the server into a `QueryResponse`.
+/// Largest body a response may decompress to. The largest real ones are a few
+/// hundred MB; this only stops a broken or hostile one from eating all memory.
+const MAX_DECOMPRESSED_BYTES: u64 = 1 << 30;
+
+/// Decode a layout 2 response from the server into a `QueryResponse`.
 ///
-/// Wire format:
+/// The body is one zstd frame around:
 /// ```text
 /// [next_slot: u64 LE][guard_len: u32 LE][guard: JSON, guard_len bytes]
 /// [num_tables: u32 LE]
 /// For each table:
-///   [name_len: u32 LE][name: UTF-8][ipc_len: u64 LE][ipc_data: Arrow IPC file bytes]
+///   [name_len: u32 LE][name: UTF-8][ipc_len: u64 LE][ipc_data: Arrow IPC stream]
 /// ```
 ///
 /// `guard_len` is 0 when the server has no rollback guard to attach (its
-/// in-memory window is empty). The guard segment was added in the Wave 2 API
-/// lock, together with the response-table renames; there is no back-compat
-/// parse of the pre-guard framing.
-pub fn decode_response(data: &[u8]) -> Result<QueryResponse> {
-    decode_bundle(data, read_ipc_file)
-}
-
-pub(crate) fn read_ipc_file(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
-    let reader = FileReader::try_new(Cursor::new(ipc), None).context("open IPC file")?;
-    collect_rows(reader)
-}
-
-pub(crate) fn read_ipc_stream(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
-    let reader = StreamReader::try_new(Cursor::new(ipc), None).context("open IPC stream")?;
-    collect_rows(reader)
-}
-
-/// The batches that have rows.
-fn collect_rows(
-    reader: impl Iterator<Item = Result<RecordBatch, arrow::error::ArrowError>>,
-) -> Result<Vec<RecordBatch>> {
-    reader
-        .filter(|batch| !matches!(batch, Ok(b) if b.num_rows() == 0))
-        .collect::<Result<_, _>>()
-        .context("read IPC batch")
-}
-
-/// Decode the framing documented on [`decode_response`], reading each table's
-/// Arrow data with `read_table`.
-pub(crate) fn decode_bundle(
-    data: &[u8],
-    read_table: impl Fn(&[u8]) -> Result<Vec<RecordBatch>>,
-) -> Result<QueryResponse> {
+/// in-memory window is empty). The columns are those of
+/// [`hypersync_solana_schema::layout2`].
+pub fn decode_response(body: &[u8]) -> Result<QueryResponse> {
+    let response_bytes = body.len();
+    let data = &decompress(body, MAX_DECOMPRESSED_BYTES)?[..];
     let mut pos = 0;
-    let response_bytes = data.len();
 
     anyhow::ensure!(data.len() >= 16, "data too short for header");
 
@@ -92,7 +67,12 @@ pub(crate) fn decode_bundle(
         let ipc_data = &data[pos..pos + ipc_len];
         pos += ipc_len;
 
-        let mut batches = read_table(ipc_data).with_context(|| format!("read {name}"))?;
+        let reader = StreamReader::try_new(Cursor::new(ipc_data), None)
+            .with_context(|| format!("open IPC stream of {name}"))?;
+        let mut batches = reader
+            .filter(|batch| !matches!(batch, Ok(b) if b.num_rows() == 0))
+            .collect::<Result<Vec<RecordBatch>, _>>()
+            .with_context(|| format!("read IPC stream of {name}"))?;
         // One concat for the whole table: joining batch by batch would copy the
         // earlier rows again each time.
         let combined = match batches.as_slice() {
@@ -113,9 +93,10 @@ pub(crate) fn decode_bundle(
         if let Some(batch) = combined {
             tables.insert(static_name, batch);
         } else {
-            let schema = hypersync_solana_schema::schema_for_table(name).unwrap_or_else(|| {
-                arrow::datatypes::SchemaRef::new(arrow::datatypes::Schema::empty())
-            });
+            let schema =
+                hypersync_solana_schema::layout2::schema_for_table(name).unwrap_or_else(|| {
+                    arrow::datatypes::SchemaRef::new(arrow::datatypes::Schema::empty())
+                });
             tables.insert(static_name, RecordBatch::new_empty(schema));
         }
     }
@@ -126,4 +107,41 @@ pub(crate) fn decode_bundle(
         data: ArrowResponseData { tables },
         response_bytes,
     })
+}
+
+fn decompress(body: &[u8], limit: u64) -> Result<Vec<u8>> {
+    let too_large = || anyhow!("response decompresses to more than {limit} bytes");
+    let announced = zstd::zstd_safe::get_frame_content_size(body)
+        .map_err(|_| anyhow!("response is not zstd"))?
+        .unwrap_or(0);
+    ensure!(announced <= limit, too_large());
+    let mut out = Vec::with_capacity(usize::try_from(announced)?);
+    zstd::stream::read::Decoder::with_buffer(body)
+        .context("open zstd frame")?
+        .take(limit + 1)
+        .read_to_end(&mut out)
+        .context("decompress response")?;
+    ensure!(out.len() as u64 <= limit, too_large());
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decompression_is_limited() {
+        let data = vec![7u8; 1000];
+        // `encode_all` does not announce the size, `bulk::compress` does.
+        for body in [
+            zstd::encode_all(&data[..], 1).unwrap(),
+            zstd::bulk::compress(&data, 1).unwrap(),
+        ] {
+            assert_eq!(decompress(&body, 1000).unwrap(), data);
+            let err = decompress(&body, 999).unwrap_err().to_string();
+            assert!(err.contains("more than 999 bytes"), "{err}");
+            assert!(decompress(&body[..body.len() - 1], 1000).is_err(), "cut");
+        }
+        assert!(decompress(&data, 1000).is_err(), "not zstd");
+    }
 }

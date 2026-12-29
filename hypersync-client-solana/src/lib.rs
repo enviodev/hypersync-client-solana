@@ -2,7 +2,6 @@ pub mod arrow_reader;
 pub mod config;
 pub mod decode;
 pub mod from_arrow;
-mod layout2;
 pub mod rate_limit;
 pub mod simple_types;
 pub mod stream;
@@ -58,6 +57,11 @@ struct QueryIdState {
 const QUERY_CACHE_HEADER: &str = "x-hypersync-query-cache";
 /// Response header carrying the id of a cached body.
 const QUERY_ID_HEADER: &str = "x-hypersync-query-id";
+/// Header naming the Arrow layout: asked for on requests, and carried back by a
+/// response that uses it.
+const ARROW_LAYOUT_HEADER: &str = "x-hypersync-arrow-layout";
+/// The only layout this client reads.
+const ARROW_LAYOUT: &str = "2";
 /// Distinct queries remembered per client; one entry is evicted past this.
 const MAX_QUERY_IDS: usize = 1024;
 /// Consecutive by-id misses after which a query stops using the cache for
@@ -89,26 +93,13 @@ struct QueryById<'a> {
     to_slot: Option<u64>,
 }
 
-/// Column types of a fetched page.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Columns {
-    /// Those of `hypersync_solana_schema`, whatever the server sent.
-    Schema,
-    /// As sent, for [`from_arrow`], which reads both.
-    AsSent,
-}
-
-/// A successful query response, not decoded yet.
-struct RawResponse {
-    body: Vec<u8>,
-    rate_limit: RateLimitInfo,
-    layout2: bool,
-}
-
 /// Outcome of a single query POST, before retry logic.
 enum PostError {
     /// Server responded with 429 Too Many Requests.
     RateLimited(RateLimitInfo),
+    /// The query worked, but its response is not in layout 2. Asking again
+    /// gives the same answer.
+    OtherLayout(RateLimitInfo),
     /// Any other request or server error.
     Other(anyhow::Error),
 }
@@ -170,7 +161,8 @@ impl Client {
             .with_context(|| format!("parse height '{}'", text.trim()))
     }
 
-    /// Execute a single query and return Arrow data.
+    /// Execute a single query and return Arrow data, with the column types the
+    /// server sent: see [`hypersync_solana_schema::layout2`].
     pub async fn get_arrow(&self, query: &SolanaQuery) -> Result<QueryResponse> {
         Ok(self.get_arrow_with_rate_limit(query).await?.response)
     }
@@ -186,29 +178,13 @@ impl Client {
         &self,
         query: &SolanaQuery,
     ) -> Result<QueryResponseWithRateLimit<QueryResponse>> {
-        self.get_page(query, Columns::Schema).await
-    }
+        let (resp_bytes, rate_limit) = self.post_with_retry(query).await.context("query arrow")?;
 
-    pub(crate) async fn get_page(
-        &self,
-        query: &SolanaQuery,
-        columns: Columns,
-    ) -> Result<QueryResponseWithRateLimit<QueryResponse>> {
-        let raw = self.post_with_retry(query).await.context("query arrow")?;
-
-        let response = if raw.layout2 {
-            layout2::decode_response(&raw.body).and_then(|mut resp| {
-                if columns == Columns::Schema {
-                    layout2::to_layout_1(&mut resp)?;
-                }
-                Ok(resp)
-            })
-        } else {
-            arrow_reader::decode_response(&raw.body)
-        };
+        let response =
+            arrow_reader::decode_response(&resp_bytes).context("decode arrow response")?;
         Ok(QueryResponseWithRateLimit {
-            response: response.context("decode arrow response")?,
-            rate_limit: raw.rate_limit,
+            response,
+            rate_limit,
         })
     }
 
@@ -222,7 +198,7 @@ impl Client {
         &self,
         query: &SolanaQuery,
     ) -> Result<QueryResponseWithRateLimit<SolanaResponse>> {
-        let result = self.get_page(query, Columns::AsSent).await?;
+        let result = self.get_arrow_with_rate_limit(query).await?;
         Ok(QueryResponseWithRateLimit {
             response: decode_response_tables(result.response)?,
             rate_limit: result.rate_limit,
@@ -295,7 +271,8 @@ impl Client {
     /// Like [`Client::get_arrow`], but decodes the Arrow tables into the
     /// `Vec<T>` shapes in [`crate::simple_types`].
     pub async fn get(&self, query: &SolanaQuery) -> Result<SolanaResponse> {
-        Ok(self.get_with_rate_limit(query).await?.response)
+        let arrow = self.get_arrow(query).await?;
+        decode_response_tables(arrow)
     }
 
     /// Execute a query that may span many server responses, paginating
@@ -307,16 +284,8 @@ impl Client {
         query: SolanaQuery,
         config: StreamConfig,
     ) -> Result<SolanaResponse> {
-        let mut pages = stream::stream_pages(self.clone(), query, config, Columns::AsSent);
-        let mut acc: Option<SolanaResponse> = None;
-        while let Some(page) = pages.recv().await {
-            let page = decode_response_tables(page?)?;
-            match &mut acc {
-                None => acc = Some(page),
-                Some(acc) => append_page(acc, page),
-            }
-        }
-        acc.ok_or_else(|| anyhow::anyhow!("no data returned"))
+        let arrow = self.collect_arrow(query, config).await?;
+        decode_response_tables(arrow)
     }
 
     /// Executes the query POST once. 429 responses become
@@ -332,7 +301,7 @@ impl Client {
         &self,
         query: &SolanaQuery,
         cache_key: Option<&QueryCacheKey>,
-    ) -> std::result::Result<RawResponse, PostError> {
+    ) -> std::result::Result<(Vec<u8>, RateLimitInfo), PostError> {
         let (known_id, use_cache) = match cache_key {
             Some(key) => {
                 let ids = self.lock_query_ids();
@@ -405,14 +374,12 @@ impl Client {
         Ok(res)
     }
 
-    /// A POST to one of the Arrow endpoints, asking for layout 2 if enabled.
+    /// A POST to one of the Arrow endpoints.
     fn post_arrow(&self, url: &str) -> reqwest::RequestBuilder {
-        let req = self.inner.http.post(url);
-        if self.inner.config.enable_arrow_layout_2 {
-            req.header(layout2::HEADER, layout2::HEADER_VALUE)
-        } else {
-            req
-        }
+        self.inner
+            .http
+            .post(url)
+            .header(ARROW_LAYOUT_HEADER, ARROW_LAYOUT)
     }
 
     /// Records a by-id miss for `missed_id` and returns whether the fallback
@@ -440,7 +407,7 @@ impl Client {
     /// A 429 sleeps until the window resets and retries; other transient errors
     /// use the generic exponential back-off. Once the retries are spent, the
     /// caller receives the accumulated attempt errors.
-    async fn post_with_retry(&self, query: &SolanaQuery) -> Result<RawResponse> {
+    async fn post_with_retry(&self, query: &SolanaQuery) -> Result<(Vec<u8>, RateLimitInfo)> {
         let cfg = &self.inner.config;
         let mut err = anyhow::anyhow!("");
 
@@ -464,9 +431,18 @@ impl Client {
 
         for attempt in 0..=cfg.max_num_retries {
             match self.post_once(query, cache_key.as_ref()).await {
-                Ok(raw) => {
-                    self.update_rate_limit_state(&raw.rate_limit);
-                    return Ok(raw);
+                Ok((bytes, rate_limit)) => {
+                    self.update_rate_limit_state(&rate_limit);
+                    return Ok((bytes, rate_limit));
+                }
+                Err(PostError::OtherLayout(rate_limit)) => {
+                    self.update_rate_limit_state(&rate_limit);
+                    anyhow::bail!(
+                        "the server did not answer in Arrow layout 2, the only one this client \
+                         reads. Either the server is older than layout 2, or layout 2 is turned \
+                         off there, or this response holds a value layout 2 cannot represent. \
+                         Retrying will not help; hypersync-client-solana 0.3 reads such responses"
+                    );
                 }
                 Err(PostError::RateLimited(rate_limit)) => {
                     self.update_rate_limit_state(&rate_limit);
@@ -617,14 +593,8 @@ impl Client {
 /// non-success status an error carrying the body.
 async fn read_query_response(
     resp: reqwest::Response,
-) -> std::result::Result<RawResponse, PostError> {
+) -> std::result::Result<(Vec<u8>, RateLimitInfo), PostError> {
     let status = resp.status();
-    // What the server sent decides, not what was asked for: it may not know
-    // layout 2, or not be able to use it for this response.
-    let layout2 = resp
-        .headers()
-        .get(layout2::HEADER)
-        .is_some_and(|v| v == layout2::HEADER_VALUE);
     let rate_limit = RateLimitInfo::from_response(&resp);
 
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -638,30 +608,15 @@ async fn read_query_response(
             body
         )));
     }
+    let layout = resp.headers().get(ARROW_LAYOUT_HEADER);
+    if layout.map_or(true, |v| v != ARROW_LAYOUT) {
+        return Err(PostError::OtherLayout(rate_limit));
+    }
     let bytes = resp
         .bytes()
         .await
         .map_err(|e| PostError::Other(anyhow::Error::from(e).context("read response body")))?;
-    Ok(RawResponse {
-        body: bytes.to_vec(),
-        rate_limit,
-        layout2,
-    })
-}
-
-/// Append a later page, merging as [`Client::collect_arrow`] does.
-fn append_page(acc: &mut SolanaResponse, page: SolanaResponse) {
-    acc.next_slot = page.next_slot;
-    acc.response_bytes += page.response_bytes;
-    if page.rollback_guard.is_some() {
-        acc.rollback_guard = page.rollback_guard;
-    }
-    acc.blocks.extend(page.blocks);
-    acc.transactions.extend(page.transactions);
-    acc.instruction_calls.extend(page.instruction_calls);
-    acc.logs.extend(page.logs);
-    acc.account_activity.extend(page.account_activity);
-    acc.rewards.extend(page.rewards);
+    Ok((bytes.to_vec(), rate_limit))
 }
 
 fn decode_response_tables(arrow: QueryResponse) -> Result<SolanaResponse> {

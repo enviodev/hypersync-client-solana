@@ -1,5 +1,5 @@
 //! Round-trip tests: build synthetic Arrow `RecordBatch`es matching the
-//! `hypersync_solana_schema` shapes, decode them with `from_arrow`, assert the
+//! `hypersync_solana_schema::layout2` shapes, decode them with `from_arrow`, assert the
 //! resulting structs match the inputs.
 
 use std::sync::Arc;
@@ -16,45 +16,43 @@ use hypersync_client_solana::from_arrow::*;
 use hypersync_client_solana::simple_types::{Address, Hash, LogKind, Signature, TokenState};
 use hypersync_solana_schema as schema;
 
-/// Base58 of a 32-byte address filled with `n`.
-fn addr58(n: u8) -> String {
-    Address([n; 32]).to_string()
-}
-
 fn addr(n: u8) -> Address {
     Address([n; 32])
-}
-
-/// Base58 of a 32-byte hash filled with `n`.
-fn hash58(n: u8) -> String {
-    Hash([n; 32]).to_string()
 }
 
 fn hash(n: u8) -> Hash {
     Hash([n; 32])
 }
 
-/// Base58 of a 64-byte signature filled with `n`.
-fn sig58(n: u8) -> String {
-    Signature([n; 64]).to_string()
-}
-
 fn sig(n: u8) -> Signature {
     Signature([n; 64])
 }
 
-fn make_string_list(values: Vec<Vec<String>>) -> ListArray {
-    let mut all_strings = Vec::new();
-    let mut offsets = vec![0i32];
-    for inner in &values {
-        for s in inner {
-            all_strings.push(Some(s.clone()));
-        }
-        offsets.push(all_strings.len() as i32);
-    }
-    let field = Arc::new(Field::new("item", DataType::Utf8, true));
-    let inner = Arc::new(StringArray::from(all_strings));
-    ListArray::new(field, OffsetBuffer::new(offsets.into()), inner, None)
+fn ids<const N: usize>(values: Vec<impl Into<Option<[u8; N]>>>) -> FixedSizeBinaryArray {
+    let values = values.into_iter().map(Into::into);
+    FixedSizeBinaryArray::try_from_sparse_iter_with_size(values, N as i32).unwrap()
+}
+
+/// `instruction_address` values, packed by hand.
+fn paths(values: Vec<&[u8]>) -> FixedSizeBinaryArray {
+    let values = values.into_iter().map(|used| {
+        let mut packed = [0u8; 18];
+        packed[..used.len()].copy_from_slice(used);
+        packed
+    });
+    ids(values.collect())
+}
+
+fn id_list<const N: usize>(values: Vec<Vec<[u8; N]>>) -> ListArray {
+    let lengths: Vec<usize> = values.iter().map(Vec::len).collect();
+    let inner = ids(values.into_iter().flatten().map(Some).collect());
+    let field = Field::new("item", DataType::FixedSizeBinary(N as i32), true);
+    ListArray::new(
+        Arc::new(field),
+        OffsetBuffer::from_lengths(lengths),
+        Arc::new(inner),
+        None,
+    )
 }
 
 fn make_u32_list(values: Vec<Vec<u32>>) -> ListArray {
@@ -74,12 +72,12 @@ fn make_u32_list(values: Vec<Vec<u32>>) -> ListArray {
 #[test]
 fn blocks_round_trip() {
     let batch = RecordBatch::try_new(
-        schema::block(),
+        schema::layout2::schema_for_table("blocks").unwrap(),
         vec![
             Arc::new(UInt64Array::from(vec![100u64, 101])),
-            Arc::new(StringArray::from(vec![hash58(1), hash58(2)])),
+            Arc::new(ids(vec![[1; 32], [2; 32]])),
             Arc::new(UInt64Array::from(vec![Some(99u64), None])),
-            Arc::new(StringArray::from(vec![Some(hash58(3)), None])),
+            Arc::new(ids(vec![Some([3; 32]), None])),
             Arc::new(Int64Array::from(vec![Some(1_700_000_000i64), None])),
             Arc::new(UInt64Array::from(vec![Some(50u64), Some(51)])),
         ],
@@ -100,25 +98,21 @@ fn blocks_round_trip() {
 #[test]
 fn transactions_round_trip() {
     let batch = RecordBatch::try_new(
-        schema::transaction(),
+        schema::layout2::schema_for_table("transactions").unwrap(),
         vec![
             Arc::new(UInt64Array::from(vec![200u64])),
             Arc::new(UInt32Array::from(vec![3u32])),
-            Arc::new(make_string_list(vec![vec![sig58(1), sig58(2)]])),
-            Arc::new(StringArray::from(vec![Some(addr58(10))])),
+            Arc::new(id_list(vec![vec![[1; 64], [2; 64]]])),
+            Arc::new(ids(vec![Some([10; 32])])),
             Arc::new(BooleanArray::from(vec![Some(true)])),
             Arc::new(StringArray::from(vec![None as Option<&str>])),
             Arc::new(UInt64Array::from(vec![Some(5_000u64)])),
             Arc::new(UInt64Array::from(vec![Some(12_345u64)])),
-            Arc::new(make_string_list(vec![vec![
-                addr58(11),
-                addr58(12),
-                addr58(13),
-            ]])),
-            Arc::new(StringArray::from(vec![Some(hash58(4))])),
-            Arc::new(StringArray::from(vec![Some("legacy")])),
-            Arc::new(make_string_list(vec![vec![addr58(14)]])),
-            Arc::new(make_string_list(vec![vec![]])),
+            Arc::new(id_list(vec![vec![[11; 32], [12; 32], [13; 32]]])),
+            Arc::new(ids(vec![Some([4; 32])])),
+            Arc::new(UInt8Array::from(vec![Some(255)])),
+            Arc::new(id_list(vec![vec![[14; 32]]])),
+            Arc::new(id_list::<32>(vec![vec![]])),
             Arc::new(BooleanArray::from(vec![Some(true)])),
         ],
     )
@@ -166,14 +160,14 @@ fn instruction_calls_round_trip() {
     .unwrap();
 
     let batch = RecordBatch::try_new(
-        schema::instruction_call(),
+        schema::layout2::schema_for_table("instruction_calls").unwrap(),
         vec![
             Arc::new(UInt64Array::from(vec![300u64, 301])),
             Arc::new(UInt32Array::from(vec![0u32, 1])),
-            Arc::new(make_u32_list(vec![vec![0u32], vec![1, 0]])),
-            Arc::new(StringArray::from(vec![addr58(20), addr58(21)])),
+            Arc::new(paths(vec![&[1, 0], &[2, 0, 1, 0]])),
+            Arc::new(ids(vec![[20; 32], [21; 32]])),
             Arc::new(UInt32Array::from(vec![Some(4u32), None])),
-            Arc::new(make_string_list(vec![vec![addr58(30), addr58(31)], vec![]])),
+            Arc::new(id_list(vec![vec![[30; 32], [31; 32]], vec![]])),
             Arc::new(make_u32_list(vec![vec![0u32, 1], vec![]])),
             Arc::new(BinaryArray::from_opt_vec(vec![
                 Some(&[0x0fu8, 0xaa, 0xbb] as &[u8]),
@@ -183,16 +177,16 @@ fn instruction_calls_round_trip() {
             Arc::new(d2_arr),
             Arc::new(d4_arr),
             Arc::new(d8_arr),
-            Arc::new(StringArray::from(vec![Some(addr58(30)), None])),
-            Arc::new(StringArray::from(vec![Some(addr58(31)), None])),
-            Arc::new(StringArray::from(vec![None, None] as Vec<Option<&str>>)),
-            Arc::new(StringArray::from(vec![None, None] as Vec<Option<&str>>)),
-            Arc::new(StringArray::from(vec![None, None] as Vec<Option<&str>>)),
-            Arc::new(StringArray::from(vec![None, None] as Vec<Option<&str>>)),
-            Arc::new(StringArray::from(vec![None, None] as Vec<Option<&str>>)),
-            Arc::new(StringArray::from(vec![None, None] as Vec<Option<&str>>)),
-            Arc::new(StringArray::from(vec![None, None] as Vec<Option<&str>>)),
-            Arc::new(StringArray::from(vec![None, None] as Vec<Option<&str>>)),
+            Arc::new(ids(vec![Some([30; 32]), None])),
+            Arc::new(ids(vec![Some([31; 32]), None])),
+            Arc::new(ids(vec![None::<[u8; 32]>; 2])),
+            Arc::new(ids(vec![None::<[u8; 32]>; 2])),
+            Arc::new(ids(vec![None::<[u8; 32]>; 2])),
+            Arc::new(ids(vec![None::<[u8; 32]>; 2])),
+            Arc::new(ids(vec![None::<[u8; 32]>; 2])),
+            Arc::new(ids(vec![None::<[u8; 32]>; 2])),
+            Arc::new(ids(vec![None::<[u8; 32]>; 2])),
+            Arc::new(ids(vec![None::<[u8; 32]>; 2])),
             Arc::new(BooleanArray::from(vec![false, true])),
             Arc::new(BooleanArray::from(vec![true, true])),
             Arc::new(StringArray::from(vec![
@@ -243,12 +237,12 @@ fn instruction_calls_round_trip() {
 #[test]
 fn logs_round_trip() {
     let batch = RecordBatch::try_new(
-        schema::log(),
+        schema::layout2::schema_for_table("logs").unwrap(),
         vec![
             Arc::new(UInt64Array::from(vec![400u64, 400])),
             Arc::new(UInt32Array::from(vec![Some(2u32), Some(2)])),
-            Arc::new(make_u32_list(vec![vec![0u32], vec![0]])),
-            Arc::new(StringArray::from(vec![Some(addr58(5)), Some(addr58(5))])),
+            Arc::new(paths(vec![&[1, 0], &[1, 0]])),
+            Arc::new(ids(vec![Some([5; 32]), Some([5; 32])])),
             Arc::new(StringArray::from(vec![Some("data"), Some("brand_new")])),
             Arc::new(StringArray::from(vec![
                 Some("cGF5bG9hZA=="),
@@ -275,33 +269,27 @@ fn account_activity_round_trip() {
     // A merged row (native + token) and a token-only row, so both sides of the
     // de-merge the table represents are decoded.
     let batch = RecordBatch::try_new(
-        schema::account_activity(),
+        schema::layout2::schema_for_table("account_activity").unwrap(),
         vec![
             Arc::new(UInt64Array::from(vec![700u64, 700])),
             Arc::new(UInt32Array::from(vec![Some(1u32), Some(1u32)])),
-            Arc::new(StringArray::from(vec![Some(sig58(9)), Some(sig58(9))])),
+            Arc::new(ids(vec![Some([9; 64]), Some([9; 64])])),
             Arc::new(UInt32Array::from(vec![Some(0u32), Some(3u32)])),
-            Arc::new(StringArray::from(vec![Some(addr58(40)), Some(addr58(41))])),
+            Arc::new(ids(vec![Some([40; 32]), Some([41; 32])])),
             Arc::new(UInt64Array::from(vec![Some(100u64), None])),
             Arc::new(UInt64Array::from(vec![Some(99u64), None])),
             Arc::new(BooleanArray::from(vec![Some(true), Some(false)])),
             Arc::new(BooleanArray::from(vec![Some(true), Some(true)])),
             Arc::new(BooleanArray::from(vec![Some(true), Some(false)])),
             Arc::new(BooleanArray::from(vec![Some(false), Some(true)])),
-            Arc::new(StringArray::from(vec![None, Some(addr58(42))])),
-            Arc::new(StringArray::from(vec![None, Some(addr58(43))])),
-            Arc::new(StringArray::from(vec![None, Some(addr58(44))])),
+            Arc::new(ids(vec![None, Some([42; 32])])),
+            Arc::new(ids(vec![None, Some([43; 32])])),
+            Arc::new(ids(vec![None, Some([44; 32])])),
             Arc::new(UInt8Array::from(vec![None, Some(6u8)])),
-            Arc::new(StringArray::from(vec![None, Some("1000")])),
-            Arc::new(StringArray::from(vec![None, Some("900")])),
-            Arc::new(StringArray::from(vec![
-                None,
-                Some("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
-            ])),
-            Arc::new(StringArray::from(vec![
-                None,
-                Some("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
-            ])),
+            Arc::new(UInt64Array::from(vec![None, Some(1000)])),
+            Arc::new(UInt64Array::from(vec![None, Some(900)])),
+            Arc::new(ids(vec![None, Some([6; 32])])),
+            Arc::new(ids(vec![None, Some([6; 32])])),
         ],
     )
     .unwrap();
@@ -341,15 +329,15 @@ fn account_activity_decodes_projected_subset() {
     use arrow::datatypes::Schema;
     let projected = Arc::new(Schema::new(vec![
         Field::new("slot", DataType::UInt64, false),
-        Field::new("account", DataType::Utf8, true),
-        Field::new("mint", DataType::Utf8, true),
+        Field::new("account", DataType::FixedSizeBinary(32), true),
+        Field::new("mint", DataType::FixedSizeBinary(32), true),
     ]));
     let batch = RecordBatch::try_new(
         projected,
         vec![
             Arc::new(UInt64Array::from(vec![800u64])),
-            Arc::new(StringArray::from(vec![Some(addr58(50))])),
-            Arc::new(StringArray::from(vec![Some(addr58(51))])),
+            Arc::new(ids(vec![Some([50; 32])])),
+            Arc::new(ids(vec![Some([51; 32])])),
         ],
     )
     .unwrap();
@@ -380,25 +368,19 @@ fn transactions_decode_grain_only_projection() {
     assert_eq!(txs[0].success, None);
 }
 
-/// token_state is served as a Utf8 column; known values decode, unknown
-/// values error (server-controlled closed set).
+/// token_state is served as a code; known ones decode, unknown ones error (server-controlled closed set).
 #[test]
 fn account_activity_token_state_decodes() {
     use arrow::datatypes::Schema;
     let projected = Arc::new(Schema::new(vec![
         Field::new("slot", DataType::UInt64, false),
-        Field::new("token_state", DataType::Utf8, true),
+        Field::new("token_state", DataType::UInt8, true),
     ]));
     let batch = RecordBatch::try_new(
         projected.clone(),
         vec![
             Arc::new(UInt64Array::from(vec![1u64, 2, 3, 4])),
-            Arc::new(StringArray::from(vec![
-                Some("not_a_token"),
-                Some("opened"),
-                Some("closed"),
-                Some("persisted"),
-            ])),
+            Arc::new(UInt8Array::from(vec![0, 1, 2, 3])),
         ],
     )
     .unwrap();
@@ -417,41 +399,36 @@ fn account_activity_token_state_decodes() {
         projected,
         vec![
             Arc::new(UInt64Array::from(vec![1u64])),
-            Arc::new(StringArray::from(vec![Some("garbled")])),
+            Arc::new(UInt8Array::from(vec![4])),
         ],
     )
     .unwrap();
     assert!(account_activity_from_arrow(&bad).is_err());
 }
 
-/// A malformed base58 value in a pubkey column is corruption and must error,
-/// not silently pass through.
+/// An id of the wrong length, or a column still in its stored text type, must
+/// error, not silently pass through.
 #[test]
 fn malformed_address_errors() {
-    use arrow::datatypes::Schema;
-    let projected = Arc::new(Schema::new(vec![
-        Field::new("slot", DataType::UInt64, false),
-        Field::new("account", DataType::Utf8, true),
-    ]));
-    let batch = RecordBatch::try_new(
-        projected,
-        vec![
-            Arc::new(UInt64Array::from(vec![1u64])),
-            Arc::new(StringArray::from(vec![Some("not-base58!")])),
-        ],
-    )
-    .unwrap();
-    let err = account_activity_from_arrow(&batch).unwrap_err();
-    assert!(err.to_string().contains("account"), "{err}");
+    use arrow::array::ArrayRef;
+    let columns: [ArrayRef; 2] = [
+        Arc::new(ids(vec![[1; 31]])),
+        Arc::new(StringArray::from(vec!["text"])),
+    ];
+    for column in columns {
+        let batch = RecordBatch::try_from_iter([("account", column)]).unwrap();
+        let err = account_activity_from_arrow(&batch).unwrap_err();
+        assert!(err.to_string().contains("account"), "{err}");
+    }
 }
 
 #[test]
 fn rewards_round_trip() {
     let batch = RecordBatch::try_new(
-        schema::reward(),
+        schema::layout2::schema_for_table("rewards").unwrap(),
         vec![
             Arc::new(UInt64Array::from(vec![700u64])),
-            Arc::new(StringArray::from(vec![Some(addr58(60))])),
+            Arc::new(ids(vec![Some([60; 32])])),
             Arc::new(Int64Array::from(vec![Some(42i64)])),
             Arc::new(UInt64Array::from(vec![Some(1234u64)])),
             Arc::new(StringArray::from(vec![Some("staking")])),
@@ -473,11 +450,10 @@ fn rewards_round_trip() {
 fn missing_columns_decode_as_none() {
     let schema = Arc::new(arrow::datatypes::Schema::new(vec![Field::new(
         "blockhash",
-        DataType::Utf8,
+        DataType::FixedSizeBinary(32),
         false,
     )]));
-    let batch =
-        RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec![hash58(7)]))]).unwrap();
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(ids(vec![[7; 32]]))]).unwrap();
     let blocks = blocks_from_arrow(&batch).unwrap();
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].slot, None);
@@ -486,6 +462,6 @@ fn missing_columns_decode_as_none() {
 
 #[test]
 fn empty_batch_returns_empty_vec() {
-    let batch = RecordBatch::new_empty(schema::block());
+    let batch = RecordBatch::new_empty(schema::layout2::schema_for_table("blocks").unwrap());
     assert!(blocks_from_arrow(&batch).unwrap().is_empty());
 }

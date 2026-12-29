@@ -1,6 +1,7 @@
 #[macro_use]
 extern crate napi_derive;
 
+mod columns;
 mod config;
 mod query;
 mod types;

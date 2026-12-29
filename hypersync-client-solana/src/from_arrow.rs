@@ -3,23 +3,20 @@
 //! Column lookup is by name. Every column is optional (`opt_col`): with
 //! `field_selection` any column can be projected away, and a projected query
 //! must still decode, leaving the absent fields `None`. A column that IS
-//! present but holds malformed data (non-base58 pubkey, non-numeric token
-//! amount) errors loudly: that is corruption, not projection.
+//! present but holds malformed data (an id of the wrong length, an unknown code)
+//! errors loudly: that is corruption, not projection.
 //!
-//! The columns may have the types of `hypersync_solana_schema` (layout 1) or of
-//! layout 2, in any mix.
+//! The columns have the types of [`hypersync_solana_schema::layout2`].
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use arrow::array::{
     Array, BinaryArray, BooleanArray, FixedSizeBinaryArray, Int64Array, ListArray, StringArray,
     UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow::record_batch::RecordBatch;
 
-use crate::layout2;
 use crate::simple_types::{
-    AccountActivity, Address, Block, Hash, InstructionCall, Log, LogKind, Reward, Signature,
-    TokenState, Transaction,
+    AccountActivity, Address, Block, InstructionCall, Log, LogKind, Reward, TokenState, Transaction,
 };
 
 // ---------- column accessor helpers ----------
@@ -59,127 +56,38 @@ fn get_str(arr: &StringArray, i: usize) -> Option<String> {
     (!arr.is_null(i)).then(|| arr.value(i).to_owned())
 }
 
-/// A 32 or 64 byte value: base58 text in layout 1, the bytes in layout 2.
-trait Id: Sized {
-    fn from_text(text: &str) -> Result<Self>;
-    fn from_bytes(bytes: &[u8]) -> Result<Self>;
-}
-
-macro_rules! impl_id {
-    ($($name:ty),*) => {$(
-        impl Id for $name {
-            fn from_text(text: &str) -> Result<Self> {
-                text.parse().map_err(|e| anyhow!("{e} (value {text:?})"))
-            }
-
-            fn from_bytes(bytes: &[u8]) -> Result<Self> {
-                let len = bytes.len();
-                Ok(Self(bytes.try_into().map_err(|_| anyhow!("got {len} bytes"))?))
-            }
-        }
-    )*};
-}
-impl_id!(Address, Hash, Signature);
-
-/// A column of [`Id`]s in either layout.
-#[derive(Clone, Copy)]
-enum Ids<'a> {
-    Text(&'a StringArray),
-    Bytes(&'a FixedSizeBinaryArray),
-}
-
-impl<'a> Ids<'a> {
-    fn of(values: &'a dyn Array) -> Option<Self> {
-        let any = values.as_any();
-        any.downcast_ref()
-            .map(Self::Text)
-            .or_else(|| any.downcast_ref().map(Self::Bytes))
+/// An address, hash or signature. The wrong length is corruption and errors
+/// loudly rather than passing through.
+fn get_id<T: From<[u8; N]>, const N: usize>(
+    arr: &FixedSizeBinaryArray,
+    i: usize,
+    column: &str,
+) -> Result<Option<T>> {
+    if arr.is_null(i) {
+        return Ok(None);
     }
-
-    /// A malformed value is corruption and errors loudly rather than passing
-    /// through.
-    fn get<T: Id>(self, i: usize) -> Result<Option<T>> {
-        match self {
-            Self::Text(a) if a.is_valid(i) => T::from_text(a.value(i)).map(Some),
-            Self::Bytes(a) if a.is_valid(i) => T::from_bytes(a.value(i)).map(Some),
-            _ => Ok(None),
-        }
-    }
+    let bytes = arr.value(i);
+    <[u8; N]>::try_from(bytes)
+        .map(|bytes| Some(T::from(bytes)))
+        .map_err(|_| anyhow!("column {column} row {i}: {} bytes, not {N}", bytes.len()))
 }
 
-fn id_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<Option<Ids<'a>>> {
-    batch
-        .column_by_name(name)
-        .map(|c| Ids::of(c).ok_or_else(|| anyhow!("column {name} has unexpected arrow type")))
-        .transpose()
+/// Unpack an `instruction_address`: each place is a little-endian `u16` holding
+/// the index plus one, and the unused ones at the end are 0.
+fn get_path(arr: &FixedSizeBinaryArray, i: usize) -> Option<Vec<u32>> {
+    let path = arr
+        .value(i)
+        .chunks_exact(2)
+        .map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])))
+        .take_while(|place| *place != 0)
+        .map(|place| place - 1);
+    (!arr.is_null(i)).then(|| path.collect())
 }
 
-fn get_parsed<T: Id>(ids: Ids, i: usize, column: &str) -> Result<Option<T>> {
-    ids.get(i)
-        .with_context(|| format!("column {column} row {i}"))
-}
-
-/// Raw SPL token amounts, u64 on-chain: decimal text in layout 1.
-#[derive(Clone, Copy)]
-enum Amounts<'a> {
-    Text(&'a StringArray),
-    Number(&'a UInt64Array),
-}
-
-fn amount_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<Option<Amounts<'a>>> {
-    match opt_col(batch, name) {
-        Ok(a) => Ok(a.map(Amounts::Number)),
-        Err(_) => Ok(opt_col(batch, name)?.map(Amounts::Text)),
-    }
-}
-
-/// A non-numeric value indicates source corruption: error loudly.
-fn get_amount(amounts: Amounts, i: usize, column: &str) -> Result<Option<u64>> {
-    match amounts {
-        Amounts::Number(a) => Ok(get_u64(a, i)),
-        Amounts::Text(a) if a.is_null(i) => Ok(None),
-        Amounts::Text(a) => {
-            let s = a.value(i);
-            s.parse()
-                .map(Some)
-                .with_context(|| format!("column {column} row {i}: non-u64 amount {s:?}"))
-        }
-    }
-}
-
-/// An `instruction_address` column: index lists in layout 1, packed in layout 2.
-#[derive(Clone, Copy)]
-enum Paths<'a> {
-    Lists(&'a ListArray),
-    Packed(&'a FixedSizeBinaryArray),
-}
-
-fn path_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<Option<Paths<'a>>> {
-    match opt_col(batch, name) {
-        Ok(a) => Ok(a.map(Paths::Packed)),
-        Err(_) => Ok(opt_col(batch, name)?.map(Paths::Lists)),
-    }
-}
-
-fn get_path(paths: Paths, i: usize, column: &str) -> Result<Option<Vec<u32>>> {
-    match paths {
-        Paths::Lists(a) => get_u32_list(a, i, column),
-        Paths::Packed(a) if a.is_null(i) => Ok(None),
-        Paths::Packed(a) => Ok(Some(layout2::unpack_path(a.value(i)))),
-    }
-}
-
-/// A column that is text in layout 1 and a code in layout 2.
-#[derive(Clone, Copy)]
-enum Coded<'a> {
-    Text(&'a StringArray),
-    Code(&'a UInt8Array),
-}
-
-fn coded_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<Option<Coded<'a>>> {
-    match opt_col(batch, name) {
-        Ok(a) => Ok(a.map(Coded::Code)),
-        Err(_) => Ok(opt_col(batch, name)?.map(Coded::Text)),
+fn version_text(code: u8) -> String {
+    match code {
+        hypersync_solana_schema::layout2::LEGACY_VERSION => "legacy".to_owned(),
+        number => number.to_string(),
     }
 }
 
@@ -191,20 +99,25 @@ fn get_bytes(arr: &BinaryArray, i: usize) -> Option<Vec<u8>> {
     (!arr.is_null(i)).then(|| arr.value(i).to_vec())
 }
 
-/// Decode a list of [`Id`]s at row `i`. A null row decodes as `None`; a null or
+/// Decode a list of ids at row `i`. A null row decodes as `None`; a null or
 /// malformed ENTRY is an error (the positional layout of these lists is
 /// meaningful, so a hole is corruption).
-fn get_parsed_list<T: Id>(arr: &ListArray, i: usize, column: &str) -> Result<Option<Vec<T>>> {
+fn get_id_list<T: From<[u8; N]>, const N: usize>(
+    arr: &ListArray,
+    i: usize,
+    column: &str,
+) -> Result<Option<Vec<T>>> {
     if arr.is_null(i) {
         return Ok(None);
     }
     let values = arr.value(i);
-    let ids = Ids::of(&values)
-        .ok_or_else(|| anyhow!("column {column}: unexpected type of list values"))?;
-    (0..values.len())
+    let ids = values
+        .as_any()
+        .downcast_ref::<FixedSizeBinaryArray>()
+        .ok_or_else(|| anyhow!("column {column}: expected byte list values"))?;
+    (0..ids.len())
         .map(|j| {
-            ids.get(j)
-                .with_context(|| format!("column {column} row {i} entry {j}"))?
+            get_id(ids, j, column)?
                 .ok_or_else(|| anyhow!("column {column} row {i}: null entry at position {j}"))
         })
         .collect::<Result<_>>()
@@ -242,9 +155,9 @@ pub fn blocks_from_arrow(batch: &RecordBatch) -> Result<Vec<Block>> {
         return Ok(Vec::new());
     }
     let slot = opt_col::<UInt64Array>(batch, "slot")?;
-    let blockhash = id_col(batch, "blockhash")?;
+    let blockhash = opt_col::<FixedSizeBinaryArray>(batch, "blockhash")?;
     let parent_slot = opt_col::<UInt64Array>(batch, "parent_slot")?;
-    let parent_blockhash = id_col(batch, "parent_blockhash")?;
+    let parent_blockhash = opt_col::<FixedSizeBinaryArray>(batch, "parent_blockhash")?;
     let block_time = opt_col::<Int64Array>(batch, "block_time")?;
     let block_height = opt_col::<UInt64Array>(batch, "block_height")?;
 
@@ -253,12 +166,12 @@ pub fn blocks_from_arrow(batch: &RecordBatch) -> Result<Vec<Block>> {
         out.push(Block {
             slot: slot.and_then(|a| get_u64(a, i)),
             blockhash: blockhash
-                .map(|a| get_parsed::<Hash>(a, i, "blocks.blockhash"))
+                .map(|a| get_id(a, i, "blocks.blockhash"))
                 .transpose()?
                 .flatten(),
             parent_slot: parent_slot.and_then(|a| get_u64(a, i)),
             parent_blockhash: parent_blockhash
-                .map(|a| get_parsed::<Hash>(a, i, "blocks.parent_blockhash"))
+                .map(|a| get_id(a, i, "blocks.parent_blockhash"))
                 .transpose()?
                 .flatten(),
             block_time: block_time.and_then(|a| get_i64(a, i)),
@@ -275,16 +188,16 @@ pub fn transactions_from_arrow(batch: &RecordBatch) -> Result<Vec<Transaction>> 
     }
     let slot = opt_col::<UInt64Array>(batch, "slot")?;
     let tx_index = opt_col::<UInt32Array>(batch, "transaction_index")?;
-    let transaction_id = id_col(batch, "transaction_id")?;
+    let transaction_id = opt_col::<FixedSizeBinaryArray>(batch, "transaction_id")?;
     let signatures = opt_col::<ListArray>(batch, "signatures")?;
-    let fee_payer = id_col(batch, "fee_payer")?;
+    let fee_payer = opt_col::<FixedSizeBinaryArray>(batch, "fee_payer")?;
     let success = opt_col::<BooleanArray>(batch, "success")?;
     let err = opt_col::<StringArray>(batch, "err")?;
     let fee = opt_col::<UInt64Array>(batch, "fee")?;
     let compute = opt_col::<UInt64Array>(batch, "compute_units_consumed")?;
     let account_keys = opt_col::<ListArray>(batch, "account_keys")?;
-    let recent_blockhash = id_col(batch, "recent_blockhash")?;
-    let version = coded_col(batch, "version")?;
+    let recent_blockhash = opt_col::<FixedSizeBinaryArray>(batch, "recent_blockhash")?;
+    let version = opt_col::<UInt8Array>(batch, "version")?;
     let loaded_w = opt_col::<ListArray>(batch, "loaded_addresses_writable")?;
     let loaded_r = opt_col::<ListArray>(batch, "loaded_addresses_readonly")?;
     let dropped_logs = opt_col::<BooleanArray>(batch, "has_dropped_log_messages")?;
@@ -295,15 +208,15 @@ pub fn transactions_from_arrow(batch: &RecordBatch) -> Result<Vec<Transaction>> 
             slot: slot.and_then(|a| get_u64(a, i)),
             transaction_index: tx_index.and_then(|a| get_u32(a, i)),
             transaction_id: transaction_id
-                .map(|a| get_parsed::<Signature>(a, i, "transactions.transaction_id"))
+                .map(|a| get_id(a, i, "transactions.transaction_id"))
                 .transpose()?
                 .flatten(),
             signatures: signatures
-                .map(|a| get_parsed_list::<Signature>(a, i, "transactions.signatures"))
+                .map(|a| get_id_list(a, i, "transactions.signatures"))
                 .transpose()?
                 .flatten(),
             fee_payer: fee_payer
-                .map(|a| get_parsed::<Address>(a, i, "transactions.fee_payer"))
+                .map(|a| get_id(a, i, "transactions.fee_payer"))
                 .transpose()?
                 .flatten(),
             success: success.and_then(|a| get_bool(a, i)),
@@ -311,23 +224,20 @@ pub fn transactions_from_arrow(batch: &RecordBatch) -> Result<Vec<Transaction>> 
             fee: fee.and_then(|a| get_u64(a, i)),
             compute_units_consumed: compute.and_then(|a| get_u64(a, i)),
             account_keys: account_keys
-                .map(|a| get_parsed_list::<Address>(a, i, "transactions.account_keys"))
+                .map(|a| get_id_list(a, i, "transactions.account_keys"))
                 .transpose()?
                 .flatten(),
             recent_blockhash: recent_blockhash
-                .map(|a| get_parsed::<Hash>(a, i, "transactions.recent_blockhash"))
+                .map(|a| get_id(a, i, "transactions.recent_blockhash"))
                 .transpose()?
                 .flatten(),
-            version: version.and_then(|v| match v {
-                Coded::Text(a) => get_str(a, i),
-                Coded::Code(a) => get_u8(a, i).map(layout2::version_text),
-            }),
+            version: version.and_then(|a| get_u8(a, i)).map(version_text),
             loaded_addresses_writable: loaded_w
-                .map(|a| get_parsed_list::<Address>(a, i, "transactions.loaded_addresses_writable"))
+                .map(|a| get_id_list(a, i, "transactions.loaded_addresses_writable"))
                 .transpose()?
                 .flatten(),
             loaded_addresses_readonly: loaded_r
-                .map(|a| get_parsed_list::<Address>(a, i, "transactions.loaded_addresses_readonly"))
+                .map(|a| get_id_list(a, i, "transactions.loaded_addresses_readonly"))
                 .transpose()?
                 .flatten(),
             has_dropped_log_messages: dropped_logs.and_then(|a| get_bool(a, i)),
@@ -343,8 +253,8 @@ pub fn instruction_calls_from_arrow(batch: &RecordBatch) -> Result<Vec<Instructi
     }
     let slot = opt_col::<UInt64Array>(batch, "slot")?;
     let tx_index = opt_col::<UInt32Array>(batch, "transaction_index")?;
-    let inst_addr = path_col(batch, "instruction_address")?;
-    let executing_account = id_col(batch, "executing_account")?;
+    let inst_addr = opt_col::<FixedSizeBinaryArray>(batch, "instruction_address")?;
+    let executing_account = opt_col::<FixedSizeBinaryArray>(batch, "executing_account")?;
     let executing_account_index = opt_col::<UInt32Array>(batch, "executing_account_index")?;
     let account_arguments = opt_col::<ListArray>(batch, "account_arguments")?;
     let account_index_arguments = opt_col::<ListArray>(batch, "account_index_arguments")?;
@@ -354,16 +264,16 @@ pub fn instruction_calls_from_arrow(batch: &RecordBatch) -> Result<Vec<Instructi
     let d4 = opt_col::<FixedSizeBinaryArray>(batch, "d4")?;
     let d8 = opt_col::<FixedSizeBinaryArray>(batch, "d8")?;
     let a = [
-        id_col(batch, "a0")?,
-        id_col(batch, "a1")?,
-        id_col(batch, "a2")?,
-        id_col(batch, "a3")?,
-        id_col(batch, "a4")?,
-        id_col(batch, "a5")?,
-        id_col(batch, "a6")?,
-        id_col(batch, "a7")?,
-        id_col(batch, "a8")?,
-        id_col(batch, "a9")?,
+        opt_col::<FixedSizeBinaryArray>(batch, "a0")?,
+        opt_col::<FixedSizeBinaryArray>(batch, "a1")?,
+        opt_col::<FixedSizeBinaryArray>(batch, "a2")?,
+        opt_col::<FixedSizeBinaryArray>(batch, "a3")?,
+        opt_col::<FixedSizeBinaryArray>(batch, "a4")?,
+        opt_col::<FixedSizeBinaryArray>(batch, "a5")?,
+        opt_col::<FixedSizeBinaryArray>(batch, "a6")?,
+        opt_col::<FixedSizeBinaryArray>(batch, "a7")?,
+        opt_col::<FixedSizeBinaryArray>(batch, "a8")?,
+        opt_col::<FixedSizeBinaryArray>(batch, "a9")?,
     ];
     let is_inner = opt_col::<BooleanArray>(batch, "is_inner")?;
     let tx_success = opt_col::<BooleanArray>(batch, "tx_success")?;
@@ -372,7 +282,7 @@ pub fn instruction_calls_from_arrow(batch: &RecordBatch) -> Result<Vec<Instructi
 
     let ax = |i: usize, pos: usize| -> Result<Option<Address>> {
         a[pos]
-            .map(|arr| get_parsed::<Address>(arr, i, "instruction_calls.a*"))
+            .map(|arr| get_id(arr, i, "instruction_calls.a*"))
             .transpose()
             .map(Option::flatten)
     };
@@ -382,17 +292,14 @@ pub fn instruction_calls_from_arrow(batch: &RecordBatch) -> Result<Vec<Instructi
         out.push(InstructionCall {
             slot: slot.and_then(|a| get_u64(a, i)),
             transaction_index: tx_index.and_then(|a| get_u32(a, i)),
-            instruction_address: inst_addr
-                .map(|a| get_path(a, i, "instruction_calls.instruction_address"))
-                .transpose()?
-                .flatten(),
+            instruction_address: inst_addr.and_then(|a| get_path(a, i)),
             executing_account: executing_account
-                .map(|a| get_parsed::<Address>(a, i, "instruction_calls.executing_account"))
+                .map(|a| get_id(a, i, "instruction_calls.executing_account"))
                 .transpose()?
                 .flatten(),
             executing_account_index: executing_account_index.and_then(|a| get_u32(a, i)),
             account_arguments: account_arguments
-                .map(|a| get_parsed_list::<Address>(a, i, "instruction_calls.account_arguments"))
+                .map(|a| get_id_list(a, i, "instruction_calls.account_arguments"))
                 .transpose()?
                 .flatten(),
             account_index_arguments: account_index_arguments
@@ -430,8 +337,8 @@ pub fn logs_from_arrow(batch: &RecordBatch) -> Result<Vec<Log>> {
     }
     let slot = opt_col::<UInt64Array>(batch, "slot")?;
     let tx_index = opt_col::<UInt32Array>(batch, "transaction_index")?;
-    let inst_addr = path_col(batch, "instruction_address")?;
-    let program_id = id_col(batch, "program_id")?;
+    let inst_addr = opt_col::<FixedSizeBinaryArray>(batch, "instruction_address")?;
+    let program_id = opt_col::<FixedSizeBinaryArray>(batch, "program_id")?;
     let kind = opt_col::<StringArray>(batch, "kind")?;
     let message = opt_col::<StringArray>(batch, "message")?;
 
@@ -440,12 +347,9 @@ pub fn logs_from_arrow(batch: &RecordBatch) -> Result<Vec<Log>> {
         out.push(Log {
             slot: slot.and_then(|a| get_u64(a, i)),
             transaction_index: tx_index.and_then(|a| get_u32(a, i)),
-            instruction_address: inst_addr
-                .map(|a| get_path(a, i, "logs.instruction_address"))
-                .transpose()?
-                .flatten(),
+            instruction_address: inst_addr.and_then(|a| get_path(a, i)),
             program_id: program_id
-                .map(|a| get_parsed::<Address>(a, i, "logs.program_id"))
+                .map(|a| get_id(a, i, "logs.program_id"))
                 .transpose()?
                 .flatten(),
             // Unknown kinds fold into Other (unknown-tolerant by design).
@@ -458,18 +362,6 @@ pub fn logs_from_arrow(batch: &RecordBatch) -> Result<Vec<Log>> {
     Ok(out)
 }
 
-/// Parse a served `token_state` value. The value set is closed and
-/// server-controlled, so an unknown string is an error, not an Other.
-fn parse_token_state(s: &str) -> Result<TokenState> {
-    Ok(match s {
-        "not_a_token" => TokenState::NotAToken,
-        "opened" => TokenState::Opened,
-        "closed" => TokenState::Closed,
-        "persisted" => TokenState::Persisted,
-        other => return Err(anyhow!("unknown token_state value {other:?}")),
-    })
-}
-
 /// Decode the merged `account_activity` table.
 pub fn account_activity_from_arrow(batch: &RecordBatch) -> Result<Vec<AccountActivity>> {
     let n = batch.num_rows();
@@ -478,24 +370,24 @@ pub fn account_activity_from_arrow(batch: &RecordBatch) -> Result<Vec<AccountAct
     }
     let slot = opt_col::<UInt64Array>(batch, "slot")?;
     let tx_index = opt_col::<UInt32Array>(batch, "transaction_index")?;
-    let transaction_id = id_col(batch, "transaction_id")?;
+    let transaction_id = opt_col::<FixedSizeBinaryArray>(batch, "transaction_id")?;
     let account_index = opt_col::<UInt32Array>(batch, "account_index")?;
-    let account = id_col(batch, "account")?;
+    let account = opt_col::<FixedSizeBinaryArray>(batch, "account")?;
     let pre_balance = opt_col::<UInt64Array>(batch, "pre_balance")?;
     let post_balance = opt_col::<UInt64Array>(batch, "post_balance")?;
     let is_signer = opt_col::<BooleanArray>(batch, "is_signer")?;
     let is_writable = opt_col::<BooleanArray>(batch, "is_writable")?;
     let is_fee_payer = opt_col::<BooleanArray>(batch, "is_fee_payer")?;
     let from_lookup_table = opt_col::<BooleanArray>(batch, "from_lookup_table")?;
-    let mint = id_col(batch, "mint")?;
-    let pre_owner = id_col(batch, "pre_owner")?;
-    let post_owner = id_col(batch, "post_owner")?;
+    let mint = opt_col::<FixedSizeBinaryArray>(batch, "mint")?;
+    let pre_owner = opt_col::<FixedSizeBinaryArray>(batch, "pre_owner")?;
+    let post_owner = opt_col::<FixedSizeBinaryArray>(batch, "post_owner")?;
     let token_decimals = opt_col::<UInt8Array>(batch, "token_decimals")?;
-    let pre_token_balance = amount_col(batch, "pre_token_balance")?;
-    let post_token_balance = amount_col(batch, "post_token_balance")?;
-    let pre_program_id = id_col(batch, "pre_program_id")?;
-    let post_program_id = id_col(batch, "post_program_id")?;
-    let token_state = coded_col(batch, "token_state")?;
+    let pre_token_balance = opt_col::<UInt64Array>(batch, "pre_token_balance")?;
+    let post_token_balance = opt_col::<UInt64Array>(batch, "post_token_balance")?;
+    let pre_program_id = opt_col::<FixedSizeBinaryArray>(batch, "pre_program_id")?;
+    let post_program_id = opt_col::<FixedSizeBinaryArray>(batch, "post_program_id")?;
+    let token_state = opt_col::<UInt8Array>(batch, "token_state")?;
 
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -503,12 +395,12 @@ pub fn account_activity_from_arrow(batch: &RecordBatch) -> Result<Vec<AccountAct
             slot: slot.and_then(|a| get_u64(a, i)),
             transaction_index: tx_index.and_then(|a| get_u32(a, i)),
             transaction_id: transaction_id
-                .map(|a| get_parsed::<Signature>(a, i, "account_activity.transaction_id"))
+                .map(|a| get_id(a, i, "account_activity.transaction_id"))
                 .transpose()?
                 .flatten(),
             account_index: account_index.and_then(|a| get_u32(a, i)),
             account: account
-                .map(|a| get_parsed::<Address>(a, i, "account_activity.account"))
+                .map(|a| get_id(a, i, "account_activity.account"))
                 .transpose()?
                 .flatten(),
             pre_balance: pre_balance.and_then(|a| get_u64(a, i)),
@@ -518,39 +410,35 @@ pub fn account_activity_from_arrow(batch: &RecordBatch) -> Result<Vec<AccountAct
             is_fee_payer: is_fee_payer.and_then(|a| get_bool(a, i)),
             from_lookup_table: from_lookup_table.and_then(|a| get_bool(a, i)),
             mint: mint
-                .map(|a| get_parsed::<Address>(a, i, "account_activity.mint"))
+                .map(|a| get_id(a, i, "account_activity.mint"))
                 .transpose()?
                 .flatten(),
             pre_owner: pre_owner
-                .map(|a| get_parsed::<Address>(a, i, "account_activity.pre_owner"))
+                .map(|a| get_id(a, i, "account_activity.pre_owner"))
                 .transpose()?
                 .flatten(),
             post_owner: post_owner
-                .map(|a| get_parsed::<Address>(a, i, "account_activity.post_owner"))
+                .map(|a| get_id(a, i, "account_activity.post_owner"))
                 .transpose()?
                 .flatten(),
             token_decimals: token_decimals.and_then(|a| get_u8(a, i)),
-            pre_token_balance: pre_token_balance
-                .map(|a| get_amount(a, i, "account_activity.pre_token_balance"))
-                .transpose()?
-                .flatten(),
-            post_token_balance: post_token_balance
-                .map(|a| get_amount(a, i, "account_activity.post_token_balance"))
-                .transpose()?
-                .flatten(),
+            pre_token_balance: pre_token_balance.and_then(|a| get_u64(a, i)),
+            post_token_balance: post_token_balance.and_then(|a| get_u64(a, i)),
             pre_program_id: pre_program_id
-                .map(|a| get_parsed::<Address>(a, i, "account_activity.pre_program_id"))
+                .map(|a| get_id(a, i, "account_activity.pre_program_id"))
                 .transpose()?
                 .flatten(),
             post_program_id: post_program_id
-                .map(|a| get_parsed::<Address>(a, i, "account_activity.post_program_id"))
+                .map(|a| get_id(a, i, "account_activity.post_program_id"))
                 .transpose()?
                 .flatten(),
-            token_state: match token_state {
-                None => None,
-                Some(Coded::Text(a)) => get_str(a, i).map(|s| parse_token_state(&s)).transpose()?,
-                Some(Coded::Code(a)) => get_u8(a, i).map(layout2::token_state).transpose()?,
-            },
+            token_state: token_state
+                .and_then(|a| get_u8(a, i))
+                .map(|code| {
+                    TokenState::from_code(code)
+                        .ok_or_else(|| anyhow!("unknown token_state code {code}"))
+                })
+                .transpose()?,
         });
     }
     Ok(out)
@@ -562,7 +450,7 @@ pub fn rewards_from_arrow(batch: &RecordBatch) -> Result<Vec<Reward>> {
         return Ok(Vec::new());
     }
     let slot = opt_col::<UInt64Array>(batch, "slot")?;
-    let pubkey = id_col(batch, "pubkey")?;
+    let pubkey = opt_col::<FixedSizeBinaryArray>(batch, "pubkey")?;
     let lamports = opt_col::<Int64Array>(batch, "lamports")?;
     let post_balance = opt_col::<UInt64Array>(batch, "post_balance")?;
     let reward_type = opt_col::<StringArray>(batch, "reward_type")?;
@@ -573,7 +461,7 @@ pub fn rewards_from_arrow(batch: &RecordBatch) -> Result<Vec<Reward>> {
         out.push(Reward {
             slot: slot.and_then(|a| get_u64(a, i)),
             pubkey: pubkey
-                .map(|a| get_parsed::<Address>(a, i, "rewards.pubkey"))
+                .map(|a| get_id(a, i, "rewards.pubkey"))
                 .transpose()?
                 .flatten(),
             lamports: lamports.and_then(|a| get_i64(a, i)),

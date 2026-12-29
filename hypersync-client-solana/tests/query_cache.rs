@@ -42,7 +42,7 @@ fn empty_response_body() -> Vec<u8> {
     b.extend_from_slice(&7u64.to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
-    b
+    zstd::encode_all(&b[..], 1).unwrap()
 }
 
 async fn spawn_server(mode: Mode) -> (String, Arc<Mutex<Vec<Seen>>>) {
@@ -126,7 +126,7 @@ async fn spawn_server(mode: Mode) -> (String, Arc<Mutex<Vec<Seen>>>) {
             } else {
                 b"{}".to_vec()
             };
-            let mut resp = format!("HTTP/1.1 {status} X\r\n");
+            let mut resp = format!("HTTP/1.1 {status} X\r\nx-hypersync-arrow-layout: 2\r\n");
             for (name, value) in headers {
                 resp.push_str(&format!("{name}: {value}\r\n"));
             }
@@ -296,28 +296,22 @@ async fn disabled_cache_sends_no_store_header() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn full_and_by_id_requests_ask_for_layout_2_unless_opted_out() {
-    for (enable_arrow_layout_2, expected) in [(None, Some("2")), (Some(false), None)] {
-        let (url, seen) = spawn_server(Mode::Caching).await;
-        let mut config = ClientConfig {
-            url,
-            ..Default::default()
-        };
-        if let Some(enable) = enable_arrow_layout_2 {
-            config.enable_arrow_layout_2 = enable;
-        }
-        let client = Client::new(config).unwrap();
-        for from in [0, 10] {
-            client.get_arrow(&page(from)).await.unwrap();
-        }
-        let seen = seen.lock().unwrap();
-        let sent: Vec<_> = seen
-            .iter()
-            .map(|s| (s.path.as_str(), s.layout.as_deref()))
-            .collect();
-        assert_eq!(
-            sent,
-            [("/query/arrow", expected), ("/query/arrow/by-id", expected)]
-        );
+async fn full_and_by_id_requests_ask_for_layout_2() {
+    let (url, seen) = spawn_server(Mode::Caching).await;
+    let client = client(url, true);
+    for from in [0, 10] {
+        client.get_arrow(&page(from)).await.unwrap();
     }
+    let seen = seen.lock().unwrap();
+    let sent: Vec<_> = seen
+        .iter()
+        .map(|s| (s.path.as_str(), s.layout.as_deref()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("/query/arrow", Some("2")),
+            ("/query/arrow/by-id", Some("2"))
+        ]
+    );
 }

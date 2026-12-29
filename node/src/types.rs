@@ -87,10 +87,14 @@ impl TryFrom<RsQueryResponse> for QueryResponse {
     }
 }
 
-fn record_batch_to_rows(batch: &RecordBatch) -> Result<Vec<RowObject>> {
+pub(crate) fn record_batch_to_rows(batch: &RecordBatch) -> Result<Vec<RowObject>> {
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
     }
+    json_rows(&crate::columns::readable(batch)?)
+}
+
+pub(crate) fn json_rows(batch: &RecordBatch) -> Result<Vec<RowObject>> {
     let mut buf = Vec::with_capacity(batch.num_rows() * 64);
     let mut writer = WriterBuilder::new()
         .with_explicit_nulls(false)

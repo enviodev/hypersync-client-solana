@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 
 use crate::config::StreamConfig;
 use crate::types::QueryResponse;
-use crate::{Client, Columns};
+use crate::Client;
 
 use hypersync_solana_net_types::query::SolanaQuery;
 
@@ -22,15 +22,6 @@ pub fn stream_arrow(
     client: Arc<Client>,
     query: SolanaQuery,
     config: StreamConfig,
-) -> mpsc::Receiver<Result<QueryResponse>> {
-    stream_pages(client, query, config, Columns::Schema)
-}
-
-pub(crate) fn stream_pages(
-    client: Arc<Client>,
-    query: SolanaQuery,
-    config: StreamConfig,
-    columns: Columns,
 ) -> mpsc::Receiver<Result<QueryResponse>> {
     let (tx, rx) = mpsc::channel(config.concurrency * 2);
 
@@ -67,8 +58,7 @@ pub(crate) fn stream_pages(
                     // next_slot instead of dropping the tail (HOS-1834).
                     while cur < chunk_to {
                         q.from_slot = cur;
-                        let page = client.get_page(&q, columns).await;
-                        match page.map(|p| p.response) {
+                        match client.get_arrow(&q).await {
                             Ok(resp) => {
                                 if resp.next_slot <= cur {
                                     let _ = chunk_tx
@@ -142,9 +132,7 @@ pub(crate) fn stream_pages(
                 // Channel closed: surface a worker panic instead of silently
                 // treating its chunk as complete.
                 if let Err(e) = handle.await {
-                    let _ = tx
-                        .send(Err(anyhow::anyhow!("chunk task failed: {}", e)))
-                        .await;
+                    let _ = tx.send(Err(anyhow::anyhow!("chunk task failed: {}", e))).await;
                     return;
                 }
             }

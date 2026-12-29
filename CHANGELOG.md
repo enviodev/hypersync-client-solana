@@ -7,24 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+## [0.4.0] - Unreleased
 
-- Arrow layout 2: `/query/arrow` and `/query/arrow/by-id` requests carry
-  `x-hypersync-arrow-layout: 2`, which asks the server for a compact,
-  zstd-compressed encoding of the same data. Public types and values do not
-  change: typed rows are read from it directly, and the Arrow methods return
-  the same column types as before. Servers without support ignore the header.
-  On by default; opt out with `ClientConfig::enable_arrow_layout_2 = false`
-  (Node: `enableArrowLayout2`).
-- `TokenState::code` and `TokenState::from_code`, the layout 2 codes.
+**Needs a server with Arrow layout 2 turned on.** This version reads nothing
+else. If the server answers in the older layout, queries fail with an error that
+says so, and are not retried. Stay on 0.3 until your server supports layout 2.
 
 ### Changed
 
-- `response_bytes` counts bytes received, so it is smaller for a layout 2
-  response. `StreamConfig::response_bytes_floor` / `response_bytes_ceiling`
-  compare against it, so streams settle on larger slot ranges per request.
-- Decoding joins each table's batches once instead of once per batch, which
-  was quadratic for responses with many small batches.
+- **Breaking:** queries use Arrow layout 2, a much smaller encoding of the same
+  data. `get_arrow`, `collect_arrow`, `stream_arrow` and
+  `get_arrow_with_rate_limit` return its column types as sent. Typed rows (`get`,
+  `collect`, `get_with_rate_limit`) and everything the Node client returns are
+  unchanged.
+- **Breaking:** `from_arrow` and `arrow_reader::decode_response` read layout 2
+  only.
+- `response_bytes` counts bytes received, so it is much smaller.
+  `StreamConfig::response_bytes_floor` / `response_bytes_ceiling` compare against
+  it, so streams settle on larger slot ranges per request.
+- Decoding joins each table's batches once instead of once per batch, which was
+  quadratic for responses with many small batches.
+
+### Added
+
+- `hypersync_solana_schema::layout2`, the Arrow schemas clients receive. The
+  schemas at the crate root still describe the stored tables.
+- `TokenState::code` and `TokenState::from_code`, the numbers layout 2 uses.
+
+### Upgrading raw Arrow code from 0.3
+
+`Address`, `Hash`, `Signature` and `TokenState` are in
+`hypersync_client_solana::simple_types`. Nulls are still nulls.
+
+| Columns | 0.3 | 0.4 | To get the old value |
+|---|---|---|---|
+| `blockhash`, `parent_blockhash`, `recent_blockhash` | `Utf8` | `FixedSizeBinary(32)` | `Hash(bytes.try_into()?).to_string()` |
+| `fee_payer`, `executing_account`, `a0` to `a9`, `program_id`, `account`, `mint`, `pre_owner`, `post_owner`, `pre_program_id`, `post_program_id`, `pubkey` | `Utf8` | `FixedSizeBinary(32)` | `Address(bytes.try_into()?).to_string()` |
+| `transaction_id` | `Utf8` | `FixedSizeBinary(64)` | `Signature(bytes.try_into()?).to_string()` |
+| `account_arguments`, `account_keys`, `loaded_addresses_writable`, `loaded_addresses_readonly` | `List<Utf8>` | `List<FixedSizeBinary(32)>` | as `Address`, for each item |
+| `signatures` | `List<Utf8>` | `List<FixedSizeBinary(64)>` | as `Signature`, for each item |
+| `pre_token_balance`, `post_token_balance` | `Utf8` | `UInt64` | `value.to_string()` |
+| `instruction_address` | `List<UInt32>` | `FixedSizeBinary(18)` | read nine little-endian `u16`, stop at the first 0, subtract 1 from each |
+| `token_state` | `Utf8` | `UInt8` | `TokenState::from_code(value)`, then `as_str()` |
+| `version` | `Utf8` | `UInt8` | `"legacy"` for 255, else `value.to_string()` |
 
 ## [0.3.0] - 2026-11-05
 

@@ -96,11 +96,6 @@ export interface ClientConfig {
    * same query send a short id instead of the whole body. Default: true.
    */
   enableQueryCache?: boolean
-  /**
-   * Whether to ask the server for Arrow layout 2, a compact encoding of the
-   * same data. Servers without support ignore the request. Default: true.
-   */
-  enableArrowLayout2?: boolean
 }
 
 /**

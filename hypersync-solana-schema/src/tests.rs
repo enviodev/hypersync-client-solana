@@ -177,3 +177,35 @@ fn test_account_activity_columns() {
 fn test_unknown_table_returns_none() {
     assert!(schema_for_table("nonexistent").is_none());
 }
+
+#[test]
+fn layout2_leaves_only_free_text_as_text() {
+    let mut text = Vec::new();
+    for table in TABLE_NAMES {
+        let schema = layout2::schema_for_table(table).unwrap();
+        assert_eq!(
+            schema.fields().len(),
+            schema_for_table(table).unwrap().fields().len()
+        );
+        for field in schema.fields() {
+            let is_text = match field.data_type() {
+                DataType::List(item) => item.data_type() == &DataType::Utf8,
+                other => other == &DataType::Utf8,
+            };
+            if is_text {
+                text.push(format!("{table}.{}", field.name()));
+            }
+        }
+    }
+    assert_eq!(
+        text,
+        [
+            "transactions.err",
+            "instruction_calls.error",
+            "logs.kind",
+            "logs.message",
+            "rewards.reward_type"
+        ]
+    );
+    assert!(layout2::schema_for_table("nonexistent").is_none());
+}

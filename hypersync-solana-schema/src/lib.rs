@@ -1,3 +1,9 @@
+//! Arrow schemas of the Solana HyperSync tables.
+//!
+//! The functions at the root describe the tables as the server stores them. What
+//! clients receive is [`layout2`].
+
+pub mod layout2;
 #[cfg(test)]
 mod tests;
 

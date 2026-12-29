@@ -12,13 +12,13 @@ use hypersync_solana_net_types::query::SolanaQuery;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Minimal valid wire body: next_slot, no rollback guard, no tables.
+/// Minimal valid wire body, compressed: next_slot, no rollback guard, no tables.
 fn wire_body(next_slot: u64) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(&next_slot.to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
-    b
+    zstd::encode_all(&b[..], 1).unwrap()
 }
 
 /// Pull the first integer following `key` out of a JSON request body.
@@ -69,15 +69,16 @@ async fn spawn_truncating_server(trunc: u64) -> String {
                         buf.extend_from_slice(&chunk[..read]);
                     };
 
-                    let body = String::from_utf8_lossy(&buf[body_start..body_start + content_length])
-                        .to_string();
+                    let body =
+                        String::from_utf8_lossy(&buf[body_start..body_start + content_length])
+                            .to_string();
                     buf.drain(..body_start + content_length);
 
                     let from = json_u64(&body, "\"from_slot\":");
                     let to = json_u64(&body, "\"to_slot\":");
                     let resp_body = wire_body(to.min(from + trunc));
                     let head = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+                        "HTTP/1.1 200 OK\r\nx-hypersync-arrow-layout: 2\r\ncontent-length: {}\r\n\r\n",
                         resp_body.len()
                     );
                     if stream.write_all(head.as_bytes()).await.is_err() {
