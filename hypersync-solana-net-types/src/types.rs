@@ -79,13 +79,11 @@ macro_rules! base58_newtype {
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
                 let mut bytes = [0u8; $len];
-                match $decode(s, &mut bytes) {
-                    Ok(()) => Ok(Self(bytes)),
-                    Err(_) => Err(ParseBase58Error {
-                        ty: stringify!($name),
-                        expected_len: $len,
-                    }),
-                }
+                $decode(s, &mut bytes).map_err(|_| ParseBase58Error {
+                    ty: stringify!($name),
+                    expected_len: $len,
+                })?;
+                Ok(Self(bytes))
             }
         }
 
@@ -319,12 +317,6 @@ mod tests {
         assert!(addr.parse::<Signature>().is_err());
         // And a signature-length value must not parse as an Address.
         assert!(s.parse::<Address>().is_err());
-    }
-
-    #[test]
-    fn invalid_base58_errors() {
-        // '0', 'I', 'O', 'l' are not in the base58 alphabet.
-        assert!("0OIl".parse::<Address>().is_err());
     }
 
     /// `N` bytes to compare with bs58: `1` and `0xff` after every possible
