@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of `bs58`, several times faster. The accepted texts are the same.
 - The message of `ParseBase58Error` is now `invalid Address: expected base58 text
   of 32 bytes`, whether a character is invalid or the length is wrong.
+- Node: an invalid address or signature in a filter is reported by its position,
+  such as `executing_account[1]`, and no longer quoted. It may be a private key
+  pasted by mistake.
 - `bs58` is no longer a dependency.
 - `hypersync-client-solana` and `hypersync-solana-schema` declare Rust 1.85, the
   version `arrow` 57 already needed. `hypersync-solana-net-types` stays at 1.75.
