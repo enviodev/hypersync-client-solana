@@ -2,7 +2,7 @@
 name = "hypersync-client-solana"
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.85"
 description = "Rust client for Solana HyperSync"
 license = "MPL-2.0"
 repository = "https://github.com/enviodev/hypersync-client-solana"

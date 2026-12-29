@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   base58 text of 32 bytes`. It no longer tells invalid characters from a wrong
   length.
 - `bs58` is no longer a dependency.
+- `hypersync-client-solana` and `hypersync-solana-schema` declare Rust 1.85, the
+  version `arrow` 57 already needed. `hypersync-solana-net-types` stays at 1.75.
 
 ## [0.3.0] - 2026-11-05
 
