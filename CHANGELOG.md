@@ -9,9 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0] - Unreleased
 
-**Needs a server with Arrow layout 2 turned on.** This version reads nothing
-else. If the server answers in the older layout, queries fail with an error that
-says so, and are not retried. Stay on 0.3 until your server supports layout 2.
+**Needs a server with Arrow layout 2.** This version reads nothing else. If the
+server answers in the older layout, queries fail with an error that says so, and
+are not retried. Stay on 0.3 until your server supports layout 2.
 
 ### Changed
 

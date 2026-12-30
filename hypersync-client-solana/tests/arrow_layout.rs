@@ -225,7 +225,6 @@ async fn another_layout_is_an_error_that_is_not_retried() {
         for part in [
             "did not answer in Arrow layout 2",
             "older than layout 2",
-            "turned off",
             "cannot represent",
         ] {
             assert!(error.contains(part), "{layout:?}: {error}");

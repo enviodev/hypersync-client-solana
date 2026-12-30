@@ -446,8 +446,8 @@ impl Client {
                     self.update_rate_limit_state(&rate_limit);
                     anyhow::bail!(
                         "the server did not answer in Arrow layout 2, the only one this client \
-                         reads. Either the server is older than layout 2, or layout 2 is turned \
-                         off there, or this response holds a value layout 2 cannot represent. \
+                         reads. Either the server is older than layout 2, or this response \
+                         holds a value layout 2 cannot represent. \
                          Retrying will not help; hypersync-client-solana 0.3 reads such responses"
                     );
                 }
