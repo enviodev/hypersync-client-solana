@@ -194,13 +194,25 @@ async fn pages_merge() {
         ..Default::default()
     };
     let client = client_of(pages()).await;
-    let resp = client.collect(query(30), config).await.unwrap();
+    let resp = client.collect(query(30), config.clone()).await.unwrap();
     assert_eq!((resp.next_slot, resp.response_bytes), (30, bytes));
     let expected: BTreeMap<_, _> = expected_rows()
         .into_iter()
         .map(|(name, rows)| (name, [&rows[..]; 3].concat()))
         .collect();
     assert_eq!(typed_rows(resp), expected);
+
+    let client = client_of(pages()).await;
+    let resp = client.collect_arrow(query(30), config).await.unwrap();
+    assert_eq!((resp.next_slot, resp.response_bytes), (30, bytes));
+    let body = zstd::encode_all(&bundle(30, &[], |_| true)[..], 1).unwrap();
+    let once = hypersync_client_solana::arrow_reader::decode_response(&body).unwrap();
+    assert_eq!(resp.data.tables.len(), once.data.tables.len());
+    for (name, batch) in once.data.tables {
+        let thrice =
+            arrow::compute::concat_batches(&batch.schema(), [&batch, &batch, &batch]).unwrap();
+        assert_eq!(resp.data.tables[name], thrice, "{name}");
+    }
 }
 
 /// Only one page is served, so a retry would fail with another error.

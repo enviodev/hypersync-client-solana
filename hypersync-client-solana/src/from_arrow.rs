@@ -99,6 +99,13 @@ fn get_bytes(arr: &BinaryArray, i: usize) -> Option<Vec<u8>> {
     (!arr.is_null(i)).then(|| arr.value(i).to_vec())
 }
 
+/// Where the entries of row `i` are in the list's values. Reading them there
+/// saves making an array per row.
+fn list_range(arr: &ListArray, i: usize) -> Result<std::ops::Range<usize>> {
+    let offsets = arr.value_offsets();
+    Ok(usize::try_from(offsets[i])?..usize::try_from(offsets[i + 1])?)
+}
+
 /// Decode a list of ids at row `i`. A null row decodes as `None`; a null or
 /// malformed ENTRY is an error (the positional layout of these lists is
 /// meaningful, so a hole is corruption).
@@ -110,15 +117,19 @@ fn get_id_list<T: From<[u8; N]>, const N: usize>(
     if arr.is_null(i) {
         return Ok(None);
     }
-    let values = arr.value(i);
-    let ids = values
+    let ids = arr
+        .values()
         .as_any()
         .downcast_ref::<FixedSizeBinaryArray>()
         .ok_or_else(|| anyhow!("column {column}: expected byte list values"))?;
-    (0..ids.len())
+    let range = list_range(arr, i)?;
+    let start = range.start;
+    range
         .map(|j| {
-            get_id(ids, j, column)?
-                .ok_or_else(|| anyhow!("column {column} row {i}: null entry at position {j}"))
+            get_id(ids, j, column)?.ok_or_else(|| {
+                let place = j - start;
+                anyhow!("column {column} row {i}: null entry at position {place}")
+            })
         })
         .collect::<Result<_>>()
         .map(Some)
@@ -130,21 +141,19 @@ fn get_u32_list(arr: &ListArray, i: usize, column: &str) -> Result<Option<Vec<u3
     if arr.is_null(i) {
         return Ok(None);
     }
-    let values = arr.value(i);
-    let u32s = values
+    let u32s = arr
+        .values()
         .as_any()
         .downcast_ref::<UInt32Array>()
         .ok_or_else(|| anyhow!("column {column}: expected UInt32 list values"))?;
-    let mut out = Vec::with_capacity(u32s.len());
-    for j in 0..u32s.len() {
-        if u32s.is_null(j) {
-            return Err(anyhow!(
-                "column {column} row {i}: null entry at position {j}"
-            ));
-        }
-        out.push(u32s.value(j));
+    let range = list_range(arr, i)?;
+    if let Some(j) = range.clone().find(|j| u32s.is_null(*j)) {
+        let place = j - range.start;
+        return Err(anyhow!(
+            "column {column} row {i}: null entry at position {place}"
+        ));
     }
-    Ok(Some(out))
+    Ok(Some(u32s.values()[range].to_vec()))
 }
 
 // ---------- per-table decoders ----------
@@ -354,8 +363,8 @@ pub fn logs_from_arrow(batch: &RecordBatch) -> Result<Vec<Log>> {
                 .flatten(),
             // Unknown kinds fold into Other (unknown-tolerant by design).
             kind: kind
-                .and_then(|a| get_str(a, i))
-                .map(|s| LogKind::from_stored(&s)),
+                .filter(|a| !a.is_null(i))
+                .map(|a| LogKind::from_stored(a.value(i))),
             message: message.and_then(|a| get_str(a, i)),
         });
     }

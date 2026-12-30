@@ -25,8 +25,9 @@ says so, and are not retried. Stay on 0.3 until your server supports layout 2.
 - `response_bytes` counts bytes received, so it is much smaller.
   `StreamConfig::response_bytes_floor` / `response_bytes_ceiling` compare against
   it, so streams settle on larger slot ranges per request.
-- Decoding joins each table's batches once instead of once per batch, which was
-  quadratic for responses with many small batches.
+- Decoding takes less memory and CPU. Responses are unzipped table by table and
+  tables are not copied again. `collect` holds the Arrow data of one page at a
+  time, and `collect_arrow` joins all pages once instead of once per page.
 - A response may hold several bundles back to back, each covering the next range
   of slots. They are read as one response, and one that ends early is an error.
 

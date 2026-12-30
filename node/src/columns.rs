@@ -1,6 +1,7 @@
 //! Turns the byte and code columns of Arrow layout 2 into what JavaScript users
 //! get: base58 strings, decimal strings, index arrays and names.
 
+use std::fmt::Write;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -87,18 +88,21 @@ fn path_lists(packed: &FixedSizeBinaryArray) -> ListArray {
 }
 
 fn base58_text(bytes: &FixedSizeBinaryArray) -> Result<StringArray> {
-    let mut out = StringBuilder::with_capacity(bytes.len(), bytes.len() * 44);
+    let text_len = if bytes.value_length() == 64 { 88 } else { 44 };
+    let mut out = StringBuilder::with_capacity(bytes.len(), bytes.len() * text_len);
     for value in bytes {
         match value {
             None => out.append_null(),
             Some(v) => {
                 if let Ok(v) = <[u8; 32]>::try_from(v) {
-                    out.append_value(Address(v).to_string());
+                    write!(out, "{}", Address(v))?;
                 } else if let Ok(v) = <[u8; 64]>::try_from(v) {
-                    out.append_value(Signature(v).to_string());
+                    write!(out, "{}", Signature(v))?;
                 } else {
                     bail!("{} bytes is neither an address nor a signature", v.len());
                 }
+                // Ends the value just written.
+                out.append_value("");
             }
         }
     }

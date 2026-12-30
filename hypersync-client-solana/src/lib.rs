@@ -7,11 +7,12 @@ pub mod simple_types;
 pub mod stream;
 pub mod types;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use arrow::record_batch::RecordBatch;
 use tokio::sync::mpsc;
 
 use config::{ClientConfig, StreamConfig};
@@ -213,46 +214,43 @@ impl Client {
         config: StreamConfig,
     ) -> Result<QueryResponse> {
         let mut rx = self.stream_arrow(query, config);
-        let mut acc: Option<QueryResponse> = None;
+        let mut merged: Option<QueryResponse> = None;
+        let mut tables: BTreeMap<&'static str, Vec<RecordBatch>> = BTreeMap::new();
 
         while let Some(result) = rx.recv().await {
-            let resp = result?;
-            acc = Some(match acc {
-                None => resp,
-                Some(mut a) => {
-                    a.next_slot = resp.next_slot;
-                    a.response_bytes += resp.response_bytes;
+            let mut page = result?;
+            for (name, batch) in std::mem::take(&mut page.data.tables) {
+                let batches = tables.entry(name).or_default();
+                // An empty table still tells its columns, if no page has rows.
+                if batch.num_rows() > 0 || batches.is_empty() {
+                    if batches.first().is_some_and(|b| b.num_rows() == 0) {
+                        batches.clear();
+                    }
+                    batches.push(batch);
+                }
+            }
+            merged = Some(match merged {
+                None => page,
+                Some(earlier) => QueryResponse {
+                    next_slot: page.next_slot,
+                    response_bytes: earlier.response_bytes + page.response_bytes,
                     // Keep the most recent page's guard; a page without one
                     // (head not in memory) must not erase an earlier guard
                     // that still covers merged rows.
-                    if resp.rollback_guard.is_some() {
-                        a.rollback_guard = resp.rollback_guard;
-                    }
-                    for (name, batch) in resp.data.tables {
-                        if batch.num_rows() == 0 {
-                            continue;
-                        }
-                        if let Some(existing) = a.data.tables.get(name) {
-                            if existing.num_rows() > 0 {
-                                let merged = arrow::compute::concat_batches(
-                                    &existing.schema(),
-                                    &[existing.clone(), batch],
-                                )
-                                .with_context(|| format!("concat {} batches", name))?;
-                                a.data.tables.insert(name, merged);
-                            } else {
-                                a.data.tables.insert(name, batch);
-                            }
-                        } else {
-                            a.data.tables.insert(name, batch);
-                        }
-                    }
-                    a
-                }
+                    rollback_guard: page.rollback_guard.or(earlier.rollback_guard),
+                    data: page.data,
+                },
             });
         }
 
-        acc.ok_or_else(|| anyhow::anyhow!("no data returned"))
+        let mut merged = merged.ok_or_else(|| anyhow::anyhow!("no data returned"))?;
+        // Joined once at the end: per page would copy all earlier rows again.
+        for (name, batches) in tables {
+            let batch = arrow_reader::join(name, batches)
+                .with_context(|| format!("concat {name} batches"))?;
+            merged.data.tables.insert(name, batch);
+        }
+        Ok(merged)
     }
 
     /// Stream query results with concurrent fetching and adaptive batch sizing.
@@ -284,8 +282,17 @@ impl Client {
         query: SolanaQuery,
         config: StreamConfig,
     ) -> Result<SolanaResponse> {
-        let arrow = self.collect_arrow(query, config).await?;
-        decode_response_tables(arrow)
+        let mut rx = self.stream_arrow(query, config);
+        let mut merged: Option<SolanaResponse> = None;
+        // Decoded page by page, so the Arrow data of one page is held at a time.
+        while let Some(result) = rx.recv().await {
+            let page = decode_response_tables(result?)?;
+            merged = Some(match merged {
+                None => page,
+                Some(earlier) => append_page(earlier, page),
+            });
+        }
+        merged.ok_or_else(|| anyhow::anyhow!("no data returned"))
     }
 
     /// Executes the query POST once. 429 responses become
@@ -616,7 +623,21 @@ async fn read_query_response(
         .bytes()
         .await
         .map_err(|e| PostError::Other(anyhow::Error::from(e).context("read response body")))?;
-    Ok((bytes.to_vec(), rate_limit))
+    Ok((bytes.into(), rate_limit))
+}
+
+/// The rows of both, with the last page's `next_slot` and the latest guard.
+fn append_page(mut all: SolanaResponse, page: SolanaResponse) -> SolanaResponse {
+    all.next_slot = page.next_slot;
+    all.response_bytes += page.response_bytes;
+    all.rollback_guard = page.rollback_guard.or(all.rollback_guard);
+    all.blocks.extend(page.blocks);
+    all.transactions.extend(page.transactions);
+    all.instruction_calls.extend(page.instruction_calls);
+    all.logs.extend(page.logs);
+    all.account_activity.extend(page.account_activity);
+    all.rewards.extend(page.rewards);
+    all
 }
 
 fn decode_response_tables(arrow: QueryResponse) -> Result<SolanaResponse> {

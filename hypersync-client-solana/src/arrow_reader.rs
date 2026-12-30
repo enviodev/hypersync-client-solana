@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::sync::Arc;
 
 use anyhow::{anyhow, ensure, Context, Result};
+use arrow::buffer::Buffer;
 use arrow::datatypes::Schema;
-use arrow::ipc::reader::StreamReader;
+use arrow::ipc::reader::StreamDecoder;
 use arrow::record_batch::RecordBatch;
 
 use crate::types::{ArrowResponseData, QueryResponse};
@@ -33,40 +34,33 @@ const MAX_DECOMPRESSED_BYTES: u64 = 1 << 30;
 /// guard, and each table's rows in order. A body that ends anywhere but after a
 /// whole bundle is an error.
 pub fn decode_response(body: &[u8]) -> Result<QueryResponse> {
-    let data = decompress(body, MAX_DECOMPRESSED_BYTES)?;
-    let mut rest = Rest(&data);
-    ensure!(!rest.0.is_empty(), "response holds no data");
+    let mut data = Data::open(body, MAX_DECOMPRESSED_BYTES)?;
+    ensure!(!data.at_end()?, "response holds no data");
 
     let mut next_slot = 0;
     let mut rollback_guard = None;
-    let mut batches: BTreeMap<&str, Vec<RecordBatch>> = BTreeMap::new();
-    while !rest.0.is_empty() {
-        let bundle_next_slot = rest.u64("next slot")?;
+    let mut batches: BTreeMap<String, Vec<RecordBatch>> = BTreeMap::new();
+    while !data.at_end()? {
+        let bundle_next_slot = data.u64("next slot")?;
         ensure!(
             bundle_next_slot >= next_slot,
             "next slot goes back from {next_slot} to {bundle_next_slot}"
         );
         next_slot = bundle_next_slot;
-        let guard_len = rest.u32("rollback guard length")?;
-        let guard = rest.take(guard_len, "rollback guard")?;
+        let guard_len = data.u32("rollback guard length")?;
+        let guard = data.take(guard_len.into(), "rollback guard")?;
         if !guard.is_empty() {
-            rollback_guard = Some(serde_json::from_slice(guard).context("parse rollback guard")?);
+            rollback_guard = Some(serde_json::from_slice(&guard).context("parse rollback guard")?);
         }
-        for _ in 0..rest.u32("table count")? {
-            let name_len = rest.u32("table name length")?;
-            let name = std::str::from_utf8(rest.take(name_len, "table name")?)
+        for _ in 0..data.u32("table count")? {
+            let name_len = data.u32("table name length")?;
+            let name = String::from_utf8(data.take(name_len.into(), "table name")?)
                 .context("invalid table name")?;
-            let ipc_len = usize::try_from(rest.u64("IPC length")?).context("IPC length")?;
-            let ipc_data = rest.take(ipc_len, "IPC data")?;
-            let table = batches.entry(name).or_default();
-            let reader = StreamReader::try_new(Cursor::new(ipc_data), None)
-                .with_context(|| format!("open IPC stream of {name}"))?;
-            for batch in reader {
-                let batch = batch.with_context(|| format!("read IPC stream of {name}"))?;
-                if batch.num_rows() > 0 {
-                    table.push(batch);
-                }
-            }
+            let ipc_len = data.u64("IPC length")?;
+            let ipc_data = Buffer::from_vec(data.take(ipc_len, "IPC data")?);
+            let read =
+                read_ipc_stream(ipc_data).with_context(|| format!("read IPC stream of {name}"))?;
+            batches.entry(name).or_default().extend(read);
         }
     }
 
@@ -77,8 +71,8 @@ pub fn decode_response(body: &[u8]) -> Result<QueryResponse> {
                 .iter()
                 .find(|&&n| n == name)
                 .copied()
-                .unwrap_or_else(|| Box::leak(name.to_owned().into_boxed_str()));
-            let batch = join(name, batches).with_context(|| format!("join batches of {name}"))?;
+                .unwrap_or_else(|| Box::leak(name.clone().into_boxed_str()));
+            let batch = join(&name, batches).with_context(|| format!("join batches of {name}"))?;
             Ok((static_name, batch))
         })
         .collect::<Result<_>>()?;
@@ -91,8 +85,20 @@ pub fn decode_response(body: &[u8]) -> Result<QueryResponse> {
     })
 }
 
+/// The batches of `stream` that have rows, laid over it without copying.
+fn read_ipc_stream(mut stream: Buffer) -> Result<Vec<RecordBatch>> {
+    let mut decoder = StreamDecoder::new();
+    let mut batches = Vec::new();
+    while !stream.is_empty() {
+        let batch = decoder.decode(&mut stream)?;
+        batches.extend(batch.filter(|batch| batch.num_rows() > 0));
+    }
+    decoder.finish()?;
+    Ok(batches)
+}
+
 /// A table's batches as one, copied once however many there are.
-fn join(table: &str, mut batches: Vec<RecordBatch>) -> Result<RecordBatch> {
+pub(crate) fn join(table: &str, mut batches: Vec<RecordBatch>) -> Result<RecordBatch> {
     if batches.len() == 1 {
         return Ok(batches.remove(0));
     }
@@ -107,46 +113,68 @@ fn join(table: &str, mut batches: Vec<RecordBatch>) -> Result<RecordBatch> {
         batches
             .iter()
             .all(|b| b.schema().fields() == schema.fields()),
-        "the bundles have different columns"
+        "the parts have different columns"
     );
     Ok(arrow::compute::concat_batches(&schema, &batches)?)
 }
 
-/// What is left to read of the decompressed data.
-struct Rest<'a>(&'a [u8]);
+/// The decompressed data, read piece by piece: every table gets memory of its
+/// own, which is free again once that table is dropped.
+struct Data<'a> {
+    unzipped: BufReader<zstd::stream::read::Decoder<'a, &'a [u8]>>,
+    /// Bytes that may still be read before the response counts as broken.
+    left: u64,
+    limit: u64,
+}
 
-impl<'a> Rest<'a> {
-    fn take(&mut self, len: usize, what: &str) -> Result<&'a [u8]> {
-        ensure!(len <= self.0.len(), "truncated {what}");
-        let (taken, left) = self.0.split_at(len);
-        self.0 = left;
-        Ok(taken)
+impl<'a> Data<'a> {
+    fn open(body: &'a [u8], limit: u64) -> Result<Self> {
+        let announced = zstd::zstd_safe::get_frame_content_size(body)
+            .map_err(|_| anyhow!("response is not zstd"))?;
+        ensure!(announced.unwrap_or(0) <= limit, too_large(limit));
+        let unzipped = zstd::stream::read::Decoder::with_buffer(body).context("open zstd frame")?;
+        Ok(Self {
+            unzipped: BufReader::new(unzipped),
+            left: limit,
+            limit,
+        })
     }
 
-    fn u32(&mut self, what: &str) -> Result<usize> {
-        let bytes = self.take(4, what)?.try_into()?;
-        Ok(u32::from_le_bytes(bytes) as usize)
+    /// Whether everything was read. An error if the zstd frame was cut short.
+    fn at_end(&mut self) -> Result<bool> {
+        let next = self.unzipped.fill_buf().context("decompress response")?;
+        Ok(next.is_empty())
+    }
+
+    fn take(&mut self, len: u64, what: &str) -> Result<Vec<u8>> {
+        self.left = self
+            .left
+            .checked_sub(len)
+            .ok_or_else(|| too_large(self.limit))
+            .with_context(|| format!("read {what}"))?;
+        let mut out = Vec::with_capacity(usize::try_from(len)?);
+        self.unzipped
+            .by_ref()
+            .take(len)
+            .read_to_end(&mut out)
+            .context("decompress response")?;
+        ensure!(out.len() as u64 == len, "truncated {what}");
+        Ok(out)
+    }
+
+    fn u32(&mut self, what: &str) -> Result<u32> {
+        let bytes = self.take(4, what)?;
+        Ok(u32::from_le_bytes(bytes.as_slice().try_into()?))
     }
 
     fn u64(&mut self, what: &str) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8, what)?.try_into()?))
+        let bytes = self.take(8, what)?;
+        Ok(u64::from_le_bytes(bytes.as_slice().try_into()?))
     }
 }
 
-fn decompress(body: &[u8], limit: u64) -> Result<Vec<u8>> {
-    let too_large = || anyhow!("response decompresses to more than {limit} bytes");
-    let announced = zstd::zstd_safe::get_frame_content_size(body)
-        .map_err(|_| anyhow!("response is not zstd"))?
-        .unwrap_or(0);
-    ensure!(announced <= limit, too_large());
-    let mut out = Vec::with_capacity(usize::try_from(announced)?);
-    zstd::stream::read::Decoder::with_buffer(body)
-        .context("open zstd frame")?
-        .take(limit + 1)
-        .read_to_end(&mut out)
-        .context("decompress response")?;
-    ensure!(out.len() as u64 <= limit, too_large());
-    Ok(out)
+fn too_large(limit: u64) -> anyhow::Error {
+    anyhow!("response decompresses to more than {limit} bytes")
 }
 
 #[cfg(test)]
@@ -156,16 +184,18 @@ mod tests {
     #[test]
     fn decompression_is_limited() {
         let data = vec![7u8; 1000];
+        let read = |body: &[u8], limit| Data::open(body, limit)?.take(1000, "all");
         // `encode_all` does not announce the size, `bulk::compress` does.
         for body in [
             zstd::encode_all(&data[..], 1).unwrap(),
             zstd::bulk::compress(&data, 1).unwrap(),
         ] {
-            assert_eq!(decompress(&body, 1000).unwrap(), data);
-            let err = decompress(&body, 999).unwrap_err().to_string();
+            assert_eq!(read(&body, 1000).unwrap(), data);
+            let err = format!("{:#}", read(&body, 999).unwrap_err());
             assert!(err.contains("more than 999 bytes"), "{err}");
-            assert!(decompress(&body[..body.len() - 1], 1000).is_err(), "cut");
+            let mut cut = Data::open(&body[..body.len() - 1], 1000).unwrap();
+            assert!(cut.take(1000, "all").is_err() || cut.at_end().is_err());
         }
-        assert!(decompress(&data, 1000).is_err(), "not zstd");
+        assert!(read(&data, 1000).is_err(), "not zstd");
     }
 }
