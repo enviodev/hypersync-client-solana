@@ -117,6 +117,14 @@ pub enum TransactionField {
     LoadedAddressesReadonly,
     /// True when the validator truncated this transaction's log output.
     HasDroppedLogMessages,
+    /// Total priority fee in lamports. Version 1 transactions only.
+    PriorityFee,
+    /// Requested compute unit limit. Version 1 transactions only.
+    ComputeUnitLimit,
+    /// Limit on loaded account data, in bytes. Version 1 transactions only.
+    LoadedAccountsDataSizeLimit,
+    /// Requested heap size, in bytes. Version 1 transactions only.
+    HeapSize,
 }
 
 #[derive(
@@ -272,6 +280,8 @@ pub enum RewardField {
     PostBalance,
     RewardType,
     Commission,
+    /// Commission in basis points, for sources that report it.
+    CommissionBps,
 }
 
 /// Lock `full_physical` and the derived-field classification to the parquet

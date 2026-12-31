@@ -225,11 +225,8 @@ impl Client {
                         }
                         if let Some(existing) = a.data.tables.get(name) {
                             if existing.num_rows() > 0 {
-                                let merged = arrow::compute::concat_batches(
-                                    &existing.schema(),
-                                    &[existing.clone(), batch],
-                                )
-                                .with_context(|| format!("concat {} batches", name))?;
+                                let merged = arrow_reader::merge_batches(existing, &batch)
+                                    .with_context(|| format!("concat {} batches", name))?;
                                 a.data.tables.insert(name, merged);
                             } else {
                                 a.data.tables.insert(name, batch);
