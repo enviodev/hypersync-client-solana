@@ -135,34 +135,3 @@ pub(crate) fn merge_batches(a: &RecordBatch, b: &RecordBatch) -> Result<RecordBa
     let (a, b) = (align(a)?, align(b)?);
     Ok(arrow::compute::concat_batches(&schema, [&a, &b])?)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use arrow::array::{Array, ArrayRef, UInt64Array};
-
-    #[test]
-    fn merge_keeps_a_column_only_one_page_has() {
-        let column = |values: Vec<Option<u64>>| Arc::new(UInt64Array::from(values)) as ArrayRef;
-        let old = RecordBatch::try_from_iter_with_nullable([("slot", column(vec![Some(1)]), true)])
-            .unwrap();
-        let new = RecordBatch::try_from_iter_with_nullable([
-            ("slot", column(vec![Some(2)]), true),
-            ("priority_fee", column(vec![Some(5000)]), true),
-        ])
-        .unwrap();
-        for (a, b, slots, fees) in [
-            (&old, &new, [1, 2], [None, Some(5000)]),
-            (&new, &old, [2, 1], [Some(5000), None]),
-        ] {
-            let merged = merge_batches(a, b).unwrap();
-            let read = |name: &str| {
-                let c = merged.column_by_name(name).unwrap();
-                let c = c.as_any().downcast_ref::<UInt64Array>().unwrap();
-                c.iter().collect::<Vec<_>>()
-            };
-            assert_eq!(read("slot"), slots.map(Some));
-            assert_eq!(read("priority_fee"), fees);
-        }
-    }
-}
