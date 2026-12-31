@@ -22,6 +22,15 @@ use tokio::net::TcpListener;
 const LAYOUT_1: &[u8] = include_bytes!("fixtures/layout1.bin");
 const LAYOUT_2: &[u8] = include_bytes!("fixtures/layout2.bin");
 
+/// Columns added after the fixtures were recorded, so they are not in them. The
+/// empty `rewards` table comes from the schema and has its newest column.
+const NEWER_THAN_FIXTURE: [(&str, &str); 4] = [
+    ("transactions", "priority_fee"),
+    ("transactions", "compute_unit_limit"),
+    ("transactions", "loaded_accounts_data_size_limit"),
+    ("transactions", "heap_size"),
+];
+
 /// What the server sends: the layout header, if any, and the body.
 type Page = (Option<&'static str>, Vec<u8>);
 
@@ -173,6 +182,7 @@ async fn arrow_tables_have_the_documented_types() {
     };
     for name in hypersync_solana_schema::TABLE_NAMES {
         let mut expected = types(schema_for_table(name).unwrap());
+        expected.retain(|(column, _)| !NEWER_THAN_FIXTURE.contains(&(*name, column.as_str())));
         match *name {
             "transactions" => {
                 expected.push(("transaction_id".into(), DataType::FixedSizeBinary(64)))
@@ -355,16 +365,19 @@ fn incomplete_or_inconsistent_bundles_are_errors() {
     }
 }
 
-/// Columns are joined by position, so bundles that order them differently must
-/// not be joined.
+/// Bundles are joined by column name: another order must not mix columns up, a
+/// column only one has is null in the other, and two types of one are an error.
 #[test]
-fn bundles_with_different_columns_are_an_error() {
-    use arrow::array::{ArrayRef, UInt64Array};
+fn bundles_with_different_columns_are_joined_by_name() {
+    use arrow::array::{ArrayRef, AsArray, StringArray, UInt64Array};
+    use arrow::datatypes::UInt64Type;
     use arrow::ipc::writer::StreamWriter;
     use arrow::record_batch::RecordBatch;
-    let bundle = |names: [&str; 2]| {
-        let column = || Arc::new(UInt64Array::from(vec![1])) as ArrayRef;
-        let batch = RecordBatch::try_from_iter(names.map(|name| (name, column()))).unwrap();
+    use hypersync_client_solana::arrow_reader::decode_response;
+    let number = |n: u64| Arc::new(UInt64Array::from(vec![n])) as ArrayRef;
+    let bundle = |columns: Vec<(&str, ArrayRef)>| {
+        let columns = columns.into_iter().map(|(name, c)| (name, c, true));
+        let batch = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
         let mut ipc = Vec::new();
         let mut writer = StreamWriter::try_new(&mut ipc, &batch.schema()).unwrap();
         writer.write(&batch).unwrap();
@@ -378,16 +391,38 @@ fn bundles_with_different_columns_are_an_error() {
         out.extend_from_slice(&ipc);
         out
     };
-    let parts = [
-        bundle(["slot", "parent_slot"]),
-        bundle(["parent_slot", "slot"]),
-    ];
-    let body = zstd::encode_all(&parts.concat()[..], 1).unwrap();
-    let error = hypersync_client_solana::arrow_reader::decode_response(&body)
-        .err()
-        .expect("the columns differ");
+    let decode =
+        |parts: [Vec<u8>; 2]| decode_response(&zstd::encode_all(&parts.concat()[..], 1).unwrap());
+
+    let joined = decode([
+        bundle(vec![("slot", number(2)), ("parent_slot", number(1))]),
+        bundle(vec![
+            ("parent_slot", number(2)),
+            ("slot", number(3)),
+            ("block_height", number(9)),
+        ]),
+    ])
+    .unwrap();
+    let values = |name| {
+        let column = joined.data.tables["blocks"].column_by_name(name).unwrap();
+        column
+            .as_primitive::<UInt64Type>()
+            .iter()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values("slot"), [Some(2), Some(3)]);
+    assert_eq!(values("parent_slot"), [Some(1), Some(2)]);
+    assert_eq!(values("block_height"), [None, Some(9)]);
+
+    let text = Arc::new(StringArray::from(vec!["2"])) as ArrayRef;
+    let error = decode([
+        bundle(vec![("slot", number(2))]),
+        bundle(vec![("slot", text)]),
+    ])
+    .err()
+    .expect("the types differ");
     assert!(
-        format!("{error:#}").contains("different columns"),
+        format!("{error:#}").contains("merge the columns"),
         "{error:#}"
     );
 }

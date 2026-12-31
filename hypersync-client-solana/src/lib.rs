@@ -448,7 +448,7 @@ impl Client {
                         "the server did not answer in Arrow layout 2, the only one this client \
                          reads. Either the server is older than layout 2, or this response \
                          holds a value layout 2 cannot represent. \
-                         Retrying will not help; hypersync-client-solana 0.3 reads such responses"
+                         Retrying will not help; hypersync-client-solana 0.4 reads such responses"
                     );
                 }
                 Err(PostError::RateLimited(rate_limit)) => {

@@ -7,11 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.4.0] - Unreleased
+## [0.5.0] - Unreleased
 
 **Needs a server with Arrow layout 2.** This version reads nothing else. If the
 server answers in the older layout, queries fail with an error that says so, and
-are not retried. Stay on 0.3 until your server supports layout 2.
+are not retried. Stay on 0.4 until your server supports layout 2.
 
 ### Changed
 
@@ -37,12 +37,12 @@ are not retried. Stay on 0.3 until your server supports layout 2.
   schemas at the crate root still describe the stored tables.
 - `TokenState::code` and `TokenState::from_code`, the numbers layout 2 uses.
 
-### Upgrading raw Arrow code from 0.3
+### Upgrading raw Arrow code from 0.4
 
 `Address`, `Hash`, `Signature` and `TokenState` are in
 `hypersync_client_solana::simple_types`. Nulls are still nulls.
 
-| Columns | 0.3 | 0.4 | To get the old value |
+| Columns | 0.4 | 0.5 | To get the old value |
 |---|---|---|---|
 | `blockhash`, `parent_blockhash`, `recent_blockhash` | `Utf8` | `FixedSizeBinary(32)` | `Hash(bytes.try_into()?).to_string()` |
 | `fee_payer`, `executing_account`, `a0` to `a9`, `program_id`, `account`, `mint`, `pre_owner`, `post_owner`, `pre_program_id`, `post_program_id`, `pubkey` | `Utf8` | `FixedSizeBinary(32)` | `Address(bytes.try_into()?).to_string()` |
@@ -53,6 +53,30 @@ are not retried. Stay on 0.3 until your server supports layout 2.
 | `instruction_address` | `List<UInt32>` | `FixedSizeBinary(18)` | read nine little-endian `u16`, stop at the first 0, subtract 1 from each |
 | `token_state` | `Utf8` | `UInt8` | `TokenState::from_code(value)`, then `as_str()` |
 | `version` | `Utf8` | `UInt8` | `"legacy"` for 255, else `value.to_string()` |
+
+## [0.4.0] - 2026-12-31
+
+### Added
+
+- `transactions`: `priority_fee` (total lamports), `compute_unit_limit`,
+  `loaded_accounts_data_size_limit` and `heap_size`, the values a version 1
+  message carries in its own config section. `None` for legacy and version 0
+  transactions, which set them through ComputeBudget instructions, and for
+  slots a server stored before it had the columns.
+- `rewards`: `commission_bps`, the commission in basis points, where the
+  source reports it.
+
+Selecting one of these fields needs a server that knows it; an older server
+rejects the query. `SolanaFieldSelection::full_physical` now includes them, so
+upgrade the server a replica pulls from before the replica itself.
+Code that builds `Transaction` or `Reward` with a full struct literal has to
+name the new fields or use `..Default::default()`.
+
+### Fixed
+
+- `collect` / `collect_arrow` merge pages by column name. When a server left a
+  column out of some pages because its stored files predate it, the merge
+  dropped that column's values or panicked.
 
 ## [0.3.0] - 2026-11-05
 

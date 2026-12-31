@@ -70,6 +70,29 @@ fn test_transaction_has_dropped_log_messages() {
 }
 
 #[test]
+fn test_transaction_config_columns() {
+    let schema = transaction();
+    for (name, data_type) in [
+        ("priority_fee", DataType::UInt64),
+        ("compute_unit_limit", DataType::UInt32),
+        ("loaded_accounts_data_size_limit", DataType::UInt32),
+        ("heap_size", DataType::UInt32),
+    ] {
+        let f = schema.field_with_name(name).unwrap();
+        assert_eq!(f.data_type(), &data_type, "{name}");
+        assert!(f.is_nullable(), "{name}");
+    }
+}
+
+#[test]
+fn test_reward_commission_bps() {
+    let schema = reward();
+    let f = schema.field_with_name("commission_bps").unwrap();
+    assert_eq!(f.data_type(), &DataType::UInt16);
+    assert!(f.is_nullable());
+}
+
+#[test]
 fn test_instruction_schema_has_account_positions() {
     let schema = instruction_call();
     for i in 0..10 {

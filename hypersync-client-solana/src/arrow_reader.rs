@@ -3,8 +3,9 @@ use std::io::{BufRead, BufReader, Read};
 use std::sync::Arc;
 
 use anyhow::{anyhow, ensure, Context, Result};
+use arrow::array::new_null_array;
 use arrow::buffer::Buffer;
-use arrow::datatypes::Schema;
+use arrow::datatypes::{Schema, SchemaRef};
 use arrow::ipc::reader::StreamDecoder;
 use arrow::record_batch::RecordBatch;
 
@@ -98,6 +99,10 @@ fn read_ipc_stream(mut stream: Buffer) -> Result<Vec<RecordBatch>> {
 }
 
 /// A table's batches as one, copied once however many there are.
+///
+/// Columns are matched by name, and one that only some batches have is null in
+/// the others: a server leaves out a column that its stored files predate, so
+/// the parts of one query can differ.
 pub(crate) fn join(table: &str, mut batches: Vec<RecordBatch>) -> Result<RecordBatch> {
     if batches.len() == 1 {
         return Ok(batches.remove(0));
@@ -107,15 +112,32 @@ pub(crate) fn join(table: &str, mut batches: Vec<RecordBatch>) -> Result<RecordB
             .unwrap_or_else(|| Arc::new(Schema::empty()));
         return Ok(RecordBatch::new_empty(schema));
     };
-    let schema = first.schema();
-    // Columns are joined by position, so another order would mix them up.
-    ensure!(
-        batches
+    let mut schema = first.schema();
+    if batches
+        .iter()
+        .any(|b| b.schema().fields() != schema.fields())
+    {
+        let schemas = batches.iter().map(|b| b.schema().as_ref().clone());
+        schema = Arc::new(Schema::try_merge(schemas).context("merge the columns of the parts")?);
+        batches = batches
             .iter()
-            .all(|b| b.schema().fields() == schema.fields()),
-        "the parts have different columns"
-    );
+            .map(|batch| align(batch, &schema))
+            .collect::<Result<_>>()?;
+    }
     Ok(arrow::compute::concat_batches(&schema, &batches)?)
+}
+
+/// `batch` with the columns of `schema`, null where it has none.
+fn align(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| match batch.column_by_name(field.name()) {
+            Some(column) => column.clone(),
+            None => new_null_array(field.data_type(), batch.num_rows()),
+        })
+        .collect();
+    Ok(RecordBatch::try_new(schema.clone(), columns)?)
 }
 
 /// The decompressed data, read piece by piece: every table gets memory of its
