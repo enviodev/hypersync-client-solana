@@ -11,7 +11,7 @@ use std::str::FromStr;
 use anyhow::{anyhow, Context, Result};
 use arrow::array::{
     Array, BinaryArray, BooleanArray, FixedSizeBinaryArray, Int64Array, ListArray, StringArray,
-    UInt32Array, UInt64Array, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow::record_batch::RecordBatch;
 
@@ -34,6 +34,10 @@ fn opt_col<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> Result<Option<
 }
 
 fn get_u64(arr: &UInt64Array, i: usize) -> Option<u64> {
+    (!arr.is_null(i)).then(|| arr.value(i))
+}
+
+fn get_u16(arr: &UInt16Array, i: usize) -> Option<u16> {
     (!arr.is_null(i)).then(|| arr.value(i))
 }
 
@@ -202,6 +206,10 @@ pub fn transactions_from_arrow(batch: &RecordBatch) -> Result<Vec<Transaction>> 
     let loaded_w = opt_col::<ListArray>(batch, "loaded_addresses_writable")?;
     let loaded_r = opt_col::<ListArray>(batch, "loaded_addresses_readonly")?;
     let dropped_logs = opt_col::<BooleanArray>(batch, "has_dropped_log_messages")?;
+    let priority_fee = opt_col::<UInt64Array>(batch, "priority_fee")?;
+    let cu_limit = opt_col::<UInt32Array>(batch, "compute_unit_limit")?;
+    let data_size_limit = opt_col::<UInt32Array>(batch, "loaded_accounts_data_size_limit")?;
+    let heap_size = opt_col::<UInt32Array>(batch, "heap_size")?;
 
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -242,6 +250,10 @@ pub fn transactions_from_arrow(batch: &RecordBatch) -> Result<Vec<Transaction>> 
                 .transpose()?
                 .flatten(),
             has_dropped_log_messages: dropped_logs.and_then(|a| get_bool(a, i)),
+            priority_fee: priority_fee.and_then(|a| get_u64(a, i)),
+            compute_unit_limit: cu_limit.and_then(|a| get_u32(a, i)),
+            loaded_accounts_data_size_limit: data_size_limit.and_then(|a| get_u32(a, i)),
+            heap_size: heap_size.and_then(|a| get_u32(a, i)),
         });
     }
     Ok(out)
@@ -477,6 +489,7 @@ pub fn rewards_from_arrow(batch: &RecordBatch) -> Result<Vec<Reward>> {
     let post_balance = opt_col::<UInt64Array>(batch, "post_balance")?;
     let reward_type = opt_col::<StringArray>(batch, "reward_type")?;
     let commission = opt_col::<UInt8Array>(batch, "commission")?;
+    let commission_bps = opt_col::<UInt16Array>(batch, "commission_bps")?;
 
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -490,6 +503,7 @@ pub fn rewards_from_arrow(batch: &RecordBatch) -> Result<Vec<Reward>> {
             post_balance: post_balance.and_then(|a| get_u64(a, i)),
             reward_type: reward_type.and_then(|a| get_str(a, i)),
             commission: commission.and_then(|a| get_u8(a, i)),
+            commission_bps: commission_bps.and_then(|a| get_u16(a, i)),
         });
     }
     Ok(out)

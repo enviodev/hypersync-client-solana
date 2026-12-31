@@ -82,6 +82,19 @@ pub struct Transaction {
     /// it from the "Log truncated" sentinel. `None` = not selected or the
     /// source could not say.
     pub has_dropped_log_messages: Option<bool>,
+    /// Total priority fee in lamports (not a price per compute unit), as set
+    /// in a version 1 message. `None` for legacy and version 0, which set it
+    /// through ComputeBudget instructions instead.
+    pub priority_fee: Option<u64>,
+    /// Compute unit limit set in a version 1 message. `None` for legacy and
+    /// version 0, and when the message leaves it unset.
+    pub compute_unit_limit: Option<u32>,
+    /// Limit on loaded account data in bytes, set in a version 1 message.
+    /// `None` as for `compute_unit_limit`.
+    pub loaded_accounts_data_size_limit: Option<u32>,
+    /// Heap size in bytes, set in a version 1 message. `None` as for
+    /// `compute_unit_limit`.
+    pub heap_size: Option<u32>,
 }
 
 /// One runtime program invocation (outer or inner). Renamed from
@@ -230,6 +243,9 @@ pub struct Reward {
     pub post_balance: Option<u64>,
     pub reward_type: Option<String>,
     pub commission: Option<u8>,
+    /// Commission in basis points (1/100 of a percent). `None` when the
+    /// source did not report it.
+    pub commission_bps: Option<u16>,
 }
 
 /// Typed Solana HyperSync response, mirroring `ArrowResponseData` table-for-table.

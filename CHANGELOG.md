@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+### Added
+
+- `transactions`: `priority_fee` (total lamports), `compute_unit_limit`,
+  `loaded_accounts_data_size_limit` and `heap_size`, the values a version 1
+  message carries in its own config section. `None` for legacy and version 0
+  transactions, which set them through ComputeBudget instructions, and for
+  slots a server stored before it had the columns.
+- `rewards`: `commission_bps`, the commission in basis points, where the
+  source reports it.
+
+Selecting one of these fields needs a server that knows it; an older server
+rejects the query. `SolanaFieldSelection::full_physical` now includes them, so
+upgrade the server a replica pulls from before the replica itself.
+Code that builds `Transaction` or `Reward` with a full struct literal has to
+name the new fields or use `..Default::default()`.
+
+### Fixed
+
+- `collect` / `collect_arrow` merge pages by column name. When a server left a
+  column out of some pages because its stored files predate it, the merge
+  dropped that column's values or panicked.
+
 ## [0.3.0] - 2026-11-05
 
 ### Added

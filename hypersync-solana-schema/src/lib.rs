@@ -51,6 +51,15 @@ pub fn transaction() -> SchemaRef {
         // SQD serves the flag directly; RPC/Firehose/Yellowstone derive it
         // from the "Log truncated" sentinel line. Null = source could not say.
         Field::new("has_dropped_log_messages", DataType::Boolean, true),
+        // Limits and fee a version 1 message sets in its own config section.
+        // Null for legacy and version 0 (those use ComputeBudget
+        // instructions) and for a value the message leaves unset.
+        // `priority_fee` is the total in lamports, not a price per compute
+        // unit.
+        Field::new("priority_fee", DataType::UInt64, true),
+        Field::new("compute_unit_limit", DataType::UInt32, true),
+        Field::new("loaded_accounts_data_size_limit", DataType::UInt32, true),
+        Field::new("heap_size", DataType::UInt32, true),
     ]))
 }
 
@@ -189,6 +198,9 @@ pub fn reward() -> SchemaRef {
         Field::new("post_balance", DataType::UInt64, true),
         Field::new("reward_type", DataType::Utf8, true),
         Field::new("commission", DataType::UInt8, true),
+        // Commission in basis points (1/100 of a percent), for sources that
+        // report it.
+        Field::new("commission_bps", DataType::UInt16, true),
     ]))
 }
 

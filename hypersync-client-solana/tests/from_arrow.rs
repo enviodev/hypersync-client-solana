@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arrow::array::{
     BinaryArray, BooleanArray, FixedSizeBinaryArray, Int64Array, ListArray, StringArray,
-    UInt32Array, UInt64Array, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field};
@@ -120,6 +120,10 @@ fn transactions_round_trip() {
             Arc::new(make_string_list(vec![vec![addr58(14)]])),
             Arc::new(make_string_list(vec![vec![]])),
             Arc::new(BooleanArray::from(vec![Some(true)])),
+            Arc::new(UInt64Array::from(vec![Some(7_000u64)])),
+            Arc::new(UInt32Array::from(vec![Some(9_961u32)])),
+            Arc::new(UInt32Array::from(vec![Some(712_113u32)])),
+            Arc::new(UInt32Array::from(vec![None as Option<u32>])),
         ],
     )
     .unwrap();
@@ -140,6 +144,10 @@ fn transactions_round_trip() {
     assert_eq!(tx.loaded_addresses_writable, Some(vec![addr(14)]));
     assert_eq!(tx.loaded_addresses_readonly, Some(vec![]));
     assert_eq!(tx.has_dropped_log_messages, Some(true));
+    assert_eq!(tx.priority_fee, Some(7_000));
+    assert_eq!(tx.compute_unit_limit, Some(9_961));
+    assert_eq!(tx.loaded_accounts_data_size_limit, Some(712_113));
+    assert_eq!(tx.heap_size, None);
 }
 
 #[test]
@@ -456,6 +464,7 @@ fn rewards_round_trip() {
             Arc::new(UInt64Array::from(vec![Some(1234u64)])),
             Arc::new(StringArray::from(vec![Some("staking")])),
             Arc::new(UInt8Array::from(vec![Some(10u8)])),
+            Arc::new(UInt16Array::from(vec![Some(1_050u16)])),
         ],
     )
     .unwrap();
@@ -464,6 +473,7 @@ fn rewards_round_trip() {
     assert_eq!(r[0].pubkey, Some(addr(60)));
     assert_eq!(r[0].lamports, Some(42));
     assert_eq!(r[0].commission, Some(10));
+    assert_eq!(r[0].commission_bps, Some(1_050));
 }
 
 /// All-Option decode: a batch carrying an unrelated subset of columns decodes

@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use arrow::array::new_null_array;
+use arrow::datatypes::Schema;
 use arrow::ipc::reader::FileReader;
 use arrow::record_batch::RecordBatch;
 
@@ -102,4 +105,33 @@ pub fn decode_response(data: &[u8]) -> Result<QueryResponse> {
         data: ArrowResponseData { tables },
         response_bytes,
     })
+}
+
+/// Appends `b` to `a`, matching columns by name and null-filling a column that
+/// only one of them has.
+///
+/// A server leaves out a column that its stored files predate, so the pages of
+/// one query can differ. `concat_batches` alone matches by position: it would
+/// drop the extra column or panic on the missing one.
+pub(crate) fn merge_batches(a: &RecordBatch, b: &RecordBatch) -> Result<RecordBatch> {
+    if a.schema().fields() == b.schema().fields() {
+        return Ok(arrow::compute::concat_batches(&a.schema(), [a, b])?);
+    }
+    let schema = Arc::new(Schema::try_merge([
+        a.schema().as_ref().clone(),
+        b.schema().as_ref().clone(),
+    ])?);
+    let align = |batch: &RecordBatch| {
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| match batch.column_by_name(field.name()) {
+                Some(column) => column.clone(),
+                None => new_null_array(field.data_type(), batch.num_rows()),
+            })
+            .collect();
+        RecordBatch::try_new(schema.clone(), columns)
+    };
+    let (a, b) = (align(a)?, align(b)?);
+    Ok(arrow::compute::concat_batches(&schema, [&a, &b])?)
 }
