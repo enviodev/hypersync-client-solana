@@ -7,6 +7,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - Unreleased
+
+**Needs a server with Arrow layout 2.** This version reads nothing else. If the
+server answers in the older layout, queries fail with an error that says so, and
+are not retried. Stay on 0.4 until your server supports layout 2.
+
+### Changed
+
+- **Breaking:** queries use Arrow layout 2, a much smaller encoding of the same
+  data. `get_arrow`, `collect_arrow`, `stream_arrow` and
+  `get_arrow_with_rate_limit` return its column types as sent. Typed rows (`get`,
+  `collect`, `get_with_rate_limit`) and everything the Node client returns are
+  unchanged.
+- **Breaking:** `from_arrow` and `arrow_reader::decode_response` read layout 2
+  only.
+- `response_bytes` counts bytes received, so it is much smaller.
+  `StreamConfig::response_bytes_floor` / `response_bytes_ceiling` compare against
+  it, so streams settle on larger slot ranges per request.
+- Decoding takes less memory and CPU. Responses are unzipped table by table and
+  tables are not copied again. `collect` holds the Arrow data of one page at a
+  time, and `collect_arrow` joins all pages once instead of once per page.
+- A response may hold several bundles back to back, each covering the next range
+  of slots. They are read as one response, and one that ends early is an error.
+
+### Added
+
+- `hypersync_solana_schema::layout2`, the Arrow schemas clients receive. The
+  schemas at the crate root still describe the stored tables.
+- `TokenState::code` and `TokenState::from_code`, the numbers layout 2 uses.
+
+### Upgrading raw Arrow code from 0.4
+
+`Address`, `Hash`, `Signature` and `TokenState` are in
+`hypersync_client_solana::simple_types`. Nulls are still nulls.
+
+| Columns | 0.4 | 0.5 | To get the old value |
+|---|---|---|---|
+| `blockhash`, `parent_blockhash`, `recent_blockhash` | `Utf8` | `FixedSizeBinary(32)` | `Hash(bytes.try_into()?).to_string()` |
+| `fee_payer`, `executing_account`, `a0` to `a9`, `program_id`, `account`, `mint`, `pre_owner`, `post_owner`, `pre_program_id`, `post_program_id`, `pubkey` | `Utf8` | `FixedSizeBinary(32)` | `Address(bytes.try_into()?).to_string()` |
+| `transaction_id` | `Utf8` | `FixedSizeBinary(64)` | `Signature(bytes.try_into()?).to_string()` |
+| `account_arguments`, `account_keys`, `loaded_addresses_writable`, `loaded_addresses_readonly` | `List<Utf8>` | `List<FixedSizeBinary(32)>` | as `Address`, for each item |
+| `signatures` | `List<Utf8>` | `List<FixedSizeBinary(64)>` | as `Signature`, for each item |
+| `pre_token_balance`, `post_token_balance` | `Utf8` | `UInt64` | `value.to_string()` |
+| `instruction_address` | `List<UInt32>` | `FixedSizeBinary(18)` | read nine little-endian `u16`, stop at the first 0, subtract 1 from each |
+| `token_state` | `Utf8` | `UInt8` | `TokenState::from_code(value)`, then `as_str()` |
+| `version` | `Utf8` | `UInt8` | `"legacy"` for 255, else `value.to_string()` |
+
+## [0.4.0] - 2026-12-31
+
+### Added
+
+- `transactions`: `priority_fee` (total lamports), `compute_unit_limit`,
+  `loaded_accounts_data_size_limit` and `heap_size`, the values a version 1
+  message carries in its own config section. `None` for legacy and version 0
+  transactions, which set them through ComputeBudget instructions, and for
+  slots a server stored before it had the columns.
+- `rewards`: `commission_bps`, the commission in basis points, where the
+  source reports it.
+
+Selecting one of these fields needs a server that knows it; an older server
+rejects the query. `SolanaFieldSelection::full_physical` now includes them, so
+upgrade the server a replica pulls from before the replica itself.
+Code that builds `Transaction` or `Reward` with a full struct literal has to
+name the new fields or use `..Default::default()`.
+
+### Fixed
+
+- `collect` / `collect_arrow` merge pages by column name. When a server left a
+  column out of some pages because its stored files predate it, the merge
+  dropped that column's values or panicked.
+
 ## [0.3.0] - 2026-11-05
 
 ### Added

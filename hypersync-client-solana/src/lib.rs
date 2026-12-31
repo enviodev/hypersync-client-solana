@@ -7,11 +7,12 @@ pub mod simple_types;
 pub mod stream;
 pub mod types;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use arrow::record_batch::RecordBatch;
 use tokio::sync::mpsc;
 
 use config::{ClientConfig, StreamConfig};
@@ -57,6 +58,11 @@ struct QueryIdState {
 const QUERY_CACHE_HEADER: &str = "x-hypersync-query-cache";
 /// Response header carrying the id of a cached body.
 const QUERY_ID_HEADER: &str = "x-hypersync-query-id";
+/// Header naming the Arrow layout: asked for on requests, and carried back by a
+/// response that uses it.
+const ARROW_LAYOUT_HEADER: &str = "x-hypersync-arrow-layout";
+/// The only layout this client reads.
+const ARROW_LAYOUT: &str = "2";
 /// Distinct queries remembered per client; one entry is evicted past this.
 const MAX_QUERY_IDS: usize = 1024;
 /// Consecutive by-id misses after which a query stops using the cache for
@@ -92,6 +98,9 @@ struct QueryById<'a> {
 enum PostError {
     /// Server responded with 429 Too Many Requests.
     RateLimited(RateLimitInfo),
+    /// The query worked, but its response is not in layout 2. Asking again
+    /// gives the same answer.
+    OtherLayout(RateLimitInfo),
     /// Any other request or server error.
     Other(anyhow::Error),
 }
@@ -153,7 +162,8 @@ impl Client {
             .with_context(|| format!("parse height '{}'", text.trim()))
     }
 
-    /// Execute a single query and return Arrow data.
+    /// Execute a single query and return Arrow data, with the column types the
+    /// server sent: see [`hypersync_solana_schema::layout2`].
     pub async fn get_arrow(&self, query: &SolanaQuery) -> Result<QueryResponse> {
         Ok(self.get_arrow_with_rate_limit(query).await?.response)
     }
@@ -204,46 +214,43 @@ impl Client {
         config: StreamConfig,
     ) -> Result<QueryResponse> {
         let mut rx = self.stream_arrow(query, config);
-        let mut acc: Option<QueryResponse> = None;
+        let mut merged: Option<QueryResponse> = None;
+        let mut tables: BTreeMap<&'static str, Vec<RecordBatch>> = BTreeMap::new();
 
         while let Some(result) = rx.recv().await {
-            let resp = result?;
-            acc = Some(match acc {
-                None => resp,
-                Some(mut a) => {
-                    a.next_slot = resp.next_slot;
-                    a.response_bytes += resp.response_bytes;
+            let mut page = result?;
+            for (name, batch) in std::mem::take(&mut page.data.tables) {
+                let batches = tables.entry(name).or_default();
+                // An empty table still tells its columns, if no page has rows.
+                if batch.num_rows() > 0 || batches.is_empty() {
+                    if batches.first().is_some_and(|b| b.num_rows() == 0) {
+                        batches.clear();
+                    }
+                    batches.push(batch);
+                }
+            }
+            merged = Some(match merged {
+                None => page,
+                Some(earlier) => QueryResponse {
+                    next_slot: page.next_slot,
+                    response_bytes: earlier.response_bytes + page.response_bytes,
                     // Keep the most recent page's guard; a page without one
                     // (head not in memory) must not erase an earlier guard
                     // that still covers merged rows.
-                    if resp.rollback_guard.is_some() {
-                        a.rollback_guard = resp.rollback_guard;
-                    }
-                    for (name, batch) in resp.data.tables {
-                        if batch.num_rows() == 0 {
-                            continue;
-                        }
-                        if let Some(existing) = a.data.tables.get(name) {
-                            if existing.num_rows() > 0 {
-                                let merged = arrow::compute::concat_batches(
-                                    &existing.schema(),
-                                    &[existing.clone(), batch],
-                                )
-                                .with_context(|| format!("concat {} batches", name))?;
-                                a.data.tables.insert(name, merged);
-                            } else {
-                                a.data.tables.insert(name, batch);
-                            }
-                        } else {
-                            a.data.tables.insert(name, batch);
-                        }
-                    }
-                    a
-                }
+                    rollback_guard: page.rollback_guard.or(earlier.rollback_guard),
+                    data: page.data,
+                },
             });
         }
 
-        acc.ok_or_else(|| anyhow::anyhow!("no data returned"))
+        let mut merged = merged.ok_or_else(|| anyhow::anyhow!("no data returned"))?;
+        // Joined once at the end: per page would copy all earlier rows again.
+        for (name, batches) in tables {
+            let batch = arrow_reader::join(name, batches)
+                .with_context(|| format!("concat {name} batches"))?;
+            merged.data.tables.insert(name, batch);
+        }
+        Ok(merged)
     }
 
     /// Stream query results with concurrent fetching and adaptive batch sizing.
@@ -275,8 +282,17 @@ impl Client {
         query: SolanaQuery,
         config: StreamConfig,
     ) -> Result<SolanaResponse> {
-        let arrow = self.collect_arrow(query, config).await?;
-        decode_response_tables(arrow)
+        let mut rx = self.stream_arrow(query, config);
+        let mut merged: Option<SolanaResponse> = None;
+        // Decoded page by page, so the Arrow data of one page is held at a time.
+        while let Some(result) = rx.recv().await {
+            let page = decode_response_tables(result?)?;
+            merged = Some(match merged {
+                None => page,
+                Some(earlier) => append_page(earlier, page),
+            });
+        }
+        merged.ok_or_else(|| anyhow::anyhow!("no data returned"))
     }
 
     /// Executes the query POST once. 429 responses become
@@ -311,9 +327,7 @@ impl Client {
         if let (Some(key), Some(id)) = (cache_key, known_id) {
             let url = format!("{}/query/arrow/by-id", self.inner.base_url);
             let resp = self
-                .inner
-                .http
-                .post(&url)
+                .post_arrow(&url)
                 .json(&QueryById {
                     query_id: &id,
                     from_slot: query.from_slot,
@@ -341,7 +355,7 @@ impl Client {
         }
 
         let url = format!("{}/query/arrow", self.inner.base_url);
-        let mut req = self.inner.http.post(&url).json(query);
+        let mut req = self.post_arrow(&url).json(query);
         if store {
             req = req.header(QUERY_CACHE_HEADER, "store");
         }
@@ -365,6 +379,14 @@ impl Client {
             ids.entry(*key).or_default().id = Some(id);
         }
         Ok(res)
+    }
+
+    /// A POST to one of the Arrow endpoints.
+    fn post_arrow(&self, url: &str) -> reqwest::RequestBuilder {
+        self.inner
+            .http
+            .post(url)
+            .header(ARROW_LAYOUT_HEADER, ARROW_LAYOUT)
     }
 
     /// Records a by-id miss for `missed_id` and returns whether the fallback
@@ -419,6 +441,15 @@ impl Client {
                 Ok((bytes, rate_limit)) => {
                     self.update_rate_limit_state(&rate_limit);
                     return Ok((bytes, rate_limit));
+                }
+                Err(PostError::OtherLayout(rate_limit)) => {
+                    self.update_rate_limit_state(&rate_limit);
+                    anyhow::bail!(
+                        "the server did not answer in Arrow layout 2, the only one this client \
+                         reads. Either the server is older than layout 2, or this response \
+                         holds a value layout 2 cannot represent. \
+                         Retrying will not help; hypersync-client-solana 0.4 reads such responses"
+                    );
                 }
                 Err(PostError::RateLimited(rate_limit)) => {
                     self.update_rate_limit_state(&rate_limit);
@@ -584,11 +615,29 @@ async fn read_query_response(
             body
         )));
     }
+    let layout = resp.headers().get(ARROW_LAYOUT_HEADER);
+    if layout.map_or(true, |v| v != ARROW_LAYOUT) {
+        return Err(PostError::OtherLayout(rate_limit));
+    }
     let bytes = resp
         .bytes()
         .await
         .map_err(|e| PostError::Other(anyhow::Error::from(e).context("read response body")))?;
-    Ok((bytes.to_vec(), rate_limit))
+    Ok((bytes.into(), rate_limit))
+}
+
+/// The rows of both, with the last page's `next_slot` and the latest guard.
+fn append_page(mut all: SolanaResponse, page: SolanaResponse) -> SolanaResponse {
+    all.next_slot = page.next_slot;
+    all.response_bytes += page.response_bytes;
+    all.rollback_guard = page.rollback_guard.or(all.rollback_guard);
+    all.blocks.extend(page.blocks);
+    all.transactions.extend(page.transactions);
+    all.instruction_calls.extend(page.instruction_calls);
+    all.logs.extend(page.logs);
+    all.account_activity.extend(page.account_activity);
+    all.rewards.extend(page.rewards);
+    all
 }
 
 fn decode_response_tables(arrow: QueryResponse) -> Result<SolanaResponse> {

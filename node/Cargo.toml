@@ -1,6 +1,6 @@
 [package]
 name = "hypersync-client-solana-node"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.77"
 description = "Node.js bindings for the Solana HyperSync client"
@@ -27,6 +27,7 @@ arrow = { workspace = true, features = ["json"] }
 
 hypersync-client-solana = { path = "../hypersync-client-solana" }
 hypersync-solana-net-types = { path = "../hypersync-solana-net-types" }
+hypersync-solana-schema = { path = "../hypersync-solana-schema" }
 
 [build-dependencies]
 napi-build = "2.3.1"

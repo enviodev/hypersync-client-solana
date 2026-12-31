@@ -20,7 +20,7 @@ fn empty_response_body() -> Vec<u8> {
     b.extend_from_slice(&7u64.to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
-    b
+    zstd::encode_all(&b[..], 1).unwrap()
 }
 
 /// Serves the scripted responses in order, one connection each, repeating the
@@ -84,7 +84,7 @@ async fn spawn_server(script: Vec<Scripted>) -> (String, Arc<AtomicUsize>) {
                 429 => "Too Many Requests",
                 _ => "Error",
             };
-            let mut resp = format!("HTTP/1.1 {status} {reason}\r\n");
+            let mut resp = format!("HTTP/1.1 {status} {reason}\r\nx-hypersync-arrow-layout: 2\r\n");
             for (name, value) in &headers {
                 resp.push_str(&format!("{name}: {value}\r\n"));
             }

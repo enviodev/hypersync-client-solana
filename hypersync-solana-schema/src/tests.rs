@@ -70,6 +70,29 @@ fn test_transaction_has_dropped_log_messages() {
 }
 
 #[test]
+fn test_transaction_config_columns() {
+    let schema = transaction();
+    for (name, data_type) in [
+        ("priority_fee", DataType::UInt64),
+        ("compute_unit_limit", DataType::UInt32),
+        ("loaded_accounts_data_size_limit", DataType::UInt32),
+        ("heap_size", DataType::UInt32),
+    ] {
+        let f = schema.field_with_name(name).unwrap();
+        assert_eq!(f.data_type(), &data_type, "{name}");
+        assert!(f.is_nullable(), "{name}");
+    }
+}
+
+#[test]
+fn test_reward_commission_bps() {
+    let schema = reward();
+    let f = schema.field_with_name("commission_bps").unwrap();
+    assert_eq!(f.data_type(), &DataType::UInt16);
+    assert!(f.is_nullable());
+}
+
+#[test]
 fn test_instruction_schema_has_account_positions() {
     let schema = instruction_call();
     for i in 0..10 {
@@ -176,4 +199,36 @@ fn test_account_activity_columns() {
 #[test]
 fn test_unknown_table_returns_none() {
     assert!(schema_for_table("nonexistent").is_none());
+}
+
+#[test]
+fn layout2_leaves_only_free_text_as_text() {
+    let mut text = Vec::new();
+    for table in TABLE_NAMES {
+        let schema = layout2::schema_for_table(table).unwrap();
+        assert_eq!(
+            schema.fields().len(),
+            schema_for_table(table).unwrap().fields().len()
+        );
+        for field in schema.fields() {
+            let is_text = match field.data_type() {
+                DataType::List(item) => item.data_type() == &DataType::Utf8,
+                other => other == &DataType::Utf8,
+            };
+            if is_text {
+                text.push(format!("{table}.{}", field.name()));
+            }
+        }
+    }
+    assert_eq!(
+        text,
+        [
+            "transactions.err",
+            "instruction_calls.error",
+            "logs.kind",
+            "logs.message",
+            "rewards.reward_type"
+        ]
+    );
+    assert!(layout2::schema_for_table("nonexistent").is_none());
 }
